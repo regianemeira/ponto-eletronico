@@ -107,6 +107,30 @@ app.post('/api/clock/:action', requireAuth, (req, res) => {
   res.json({ record: result });
 });
 
+// ─── Offline sync ───
+
+app.post('/api/clock/sync', requireAuth, (req, res) => {
+  const { punches } = req.body;
+  if (!punches || !Array.isArray(punches)) return res.status(400).json({ error: 'Dados inválidos' });
+  const results = [];
+  for (const punch of punches) {
+    try {
+      const geo = {
+        latitude: punch.body?.latitude,
+        longitude: punch.body?.longitude,
+        accuracy: punch.body?.accuracy,
+        ip_address: req.ip,
+        user_agent: req.get('User-Agent')
+      };
+      const result = db.clockActionOffline(req.session.user.id, punch.action, punch.date, punch.time, geo);
+      results.push({ action: punch.action, date: punch.date, time: punch.time, ok: !result.error, error: result.error || null });
+    } catch (err) {
+      results.push({ action: punch.action, date: punch.date, time: punch.time, ok: false, error: err.message });
+    }
+  }
+  res.json({ results });
+});
+
 // ─── Employee record routes ───
 
 app.get('/api/my-records', requireAuth, (req, res) => {

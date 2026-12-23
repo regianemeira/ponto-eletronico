@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ponto-v3';
+const CACHE_NAME = 'ponto-v4';
 const STATIC_ASSETS = [
   '/',
   '/style.css',
@@ -26,9 +26,84 @@ self.addEventListener('activate', event => {
   self.clients.claim();
 });
 
-// Fetch: network first for API, cache first for static
+// IndexedDB for offline queue
+function openOfflineDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('ponto-offline', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('queue')) {
+        db.createObjectStore('queue', { keyPath: 'id', autoIncrement: true });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function enqueueOffline(action, body) {
+  const db = await openOfflineDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('queue', 'readwrite');
+    tx.objectStore('queue').add({
+      action,
+      body,
+      timestamp: new Date().toISOString(),
+      time: new Date().toTimeString().slice(0, 5),
+      date: new Date().toISOString().slice(0, 10)
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function getOfflineQueue() {
+  const db = await openOfflineDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('queue', 'readonly');
+    const req = tx.objectStore('queue').getAll();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function clearOfflineQueue() {
+  const db = await openOfflineDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('queue', 'readwrite');
+    tx.objectStore('queue').clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// Fetch handler
 self.addEventListener('fetch', event => {
   const { request } = event;
+
+  // Intercept clock POST requests when offline
+  if (request.method === 'POST' && request.url.includes('/api/clock/') && !request.url.includes('/api/clock/sync')) {
+    event.respondWith(
+      fetch(request.clone()).catch(async () => {
+        const url = new URL(request.url);
+        const action = url.pathname.split('/').pop();
+        let body = {};
+        try { body = await request.json(); } catch {}
+        await enqueueOffline(action, body);
+
+        // Notify clients about offline punch
+        const clients = await self.clients.matchAll({ type: 'window' });
+        clients.forEach(c => c.postMessage({ type: 'offline-punch-queued', action }));
+
+        return new Response(JSON.stringify({
+          record: { offline: true, action, time: new Date().toTimeString().slice(0, 5), date: new Date().toISOString().slice(0, 10) },
+          offline: true
+        }), { headers: { 'Content-Type': 'application/json' } });
+      })
+    );
+    return;
+  }
+
   if (request.url.includes('/api/')) {
     event.respondWith(
       fetch(request).catch(() => new Response(JSON.stringify({ error: 'Sem conexão' }), {
@@ -50,6 +125,33 @@ self.addEventListener('fetch', event => {
     );
   }
 });
+
+// Sync offline punches when back online
+self.addEventListener('message', event => {
+  if (event.data && event.data.type === 'sync-offline') {
+    event.waitUntil(syncOfflinePunches());
+  }
+});
+
+async function syncOfflinePunches() {
+  const queue = await getOfflineQueue();
+  if (!queue.length) return;
+
+  try {
+    const response = await fetch('/api/clock/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ punches: queue })
+    });
+    if (response.ok) {
+      await clearOfflineQueue();
+      const clients = await self.clients.matchAll({ type: 'window' });
+      const data = await response.json();
+      clients.forEach(c => c.postMessage({ type: 'offline-sync-complete', count: queue.length, results: data.results }));
+    }
+  } catch {}
+}
 
 // Push notifications
 self.addEventListener('push', event => {

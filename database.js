@@ -363,6 +363,43 @@ function clockAction(employee_id, action, geo) {
   return result;
 }
 
+function clockActionOffline(employee_id, action, date, time, geo) {
+  let rec = getDb().prepare('SELECT * FROM records WHERE employee_id = ? AND date = ?').get(employee_id, date);
+
+  let result;
+  switch (action) {
+    case 'entry':
+      if (rec) return { error: 'Já existe registro para esta data' };
+      result = createRecord({ employee_id, date, entry: time });
+      break;
+    case 'break_start':
+      if (!rec || !rec.entry || rec.break_start) return { error: 'Ação inválida' };
+      result = updateRecord(rec.id, { break_start: time });
+      break;
+    case 'break_end':
+      if (!rec || !rec.break_start || rec.break_end) return { error: 'Ação inválida' };
+      result = updateRecord(rec.id, { break_end: time });
+      break;
+    case 'exit':
+      if (!rec || !rec.entry || rec.exit_time) return { error: 'Ação inválida' };
+      const updates = { exit_time: time };
+      if (rec.break_start && !rec.break_end) updates.break_end = time;
+      result = updateRecord(rec.id, updates);
+      break;
+    default:
+      return { error: 'Ação desconhecida' };
+  }
+
+  if (result && !result.error) {
+    createClockLog({
+      employee_id, record_id: result.id, action, time, date,
+      latitude: geo?.latitude, longitude: geo?.longitude, accuracy: geo?.accuracy,
+      ip_address: geo?.ip_address, user_agent: geo?.user_agent
+    });
+  }
+  return result;
+}
+
 // ─── Correction Requests ───
 
 function createCorrectionRequest({ employee_id, record_id, date, field, old_value, new_value, reason }) {
@@ -793,7 +830,7 @@ module.exports = {
   getEmployees, getEmployee, getActiveEmployees, authenticate,
   createEmployee, updateEmployee, deleteEmployee,
   getRecords, getRecord, getTodayRecord, createRecord, updateRecord, deleteRecord,
-  hasOddPunch, clockAction,
+  hasOddPunch, clockAction, clockActionOffline,
   createCorrectionRequest, getCorrectionRequest, getCorrectionRequests,
   reviewCorrectionRequest, getPendingCorrectionsCount,
   createMedicalCertificate, getMedicalCertificate, getMedicalCertificates,

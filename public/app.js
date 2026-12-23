@@ -65,8 +65,33 @@ function statusBadge(status) {
   return `<span class="badge ${cls}">${label}</span>`;
 }
 
+// ─── Offline Queue ───
+function openOfflineDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('ponto-offline', 1);
+    req.onupgradeneeded = () => { const db = req.result; if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', { keyPath: 'id', autoIncrement: true }); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function getOfflineQueueCount() {
+  try {
+    const db = await openOfflineDB();
+    return new Promise(resolve => {
+      const tx = db.transaction('queue', 'readonly');
+      const req = tx.objectStore('queue').count();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(0);
+    });
+  } catch { return 0; }
+}
+async function syncOffline() {
+  if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return;
+  navigator.serviceWorker.controller.postMessage({ type: 'sync-offline' });
+}
+
 // ─── State ───
-let state = { user: null, view: 'clock', pendingCorrections: 0, pendingCertificates: 0, pushSupported: false, pushSubscribed: false };
+let state = { user: null, view: 'clock', pendingCorrections: 0, pendingCertificates: 0, pushSupported: false, pushSubscribed: false, isOffline: !navigator.onLine, offlineQueue: 0 };
 
 // ─── Push Notifications ───
 async function initPush() {
@@ -128,17 +153,77 @@ function urlBase64ToUint8Array(base64String) {
 
 // ─── Init ───
 async function init() {
+  // Online/offline listeners
+  window.addEventListener('online', async () => {
+    state.isOffline = false;
+    updateOfflineBanner();
+    showToast('Conexão restaurada! Sincronizando...');
+    await syncOffline();
+    setTimeout(() => { if (state.user && state.view === 'clock') renderEmployeeView(); }, 2000);
+  });
+  window.addEventListener('offline', () => {
+    state.isOffline = true;
+    updateOfflineBanner();
+    showToast('Sem conexão. Modo offline ativo.');
+  });
+
+  // Listen for SW messages
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', async event => {
+      if (event.data.type === 'offline-punch-queued') {
+        state.offlineQueue = await getOfflineQueueCount();
+        updateOfflineBanner();
+        showToast(`Ponto registrado offline (${event.data.action}). Será sincronizado quando voltar a conexão.`);
+        if (state.view === 'clock') renderEmployeeView();
+      }
+      if (event.data.type === 'offline-sync-complete') {
+        state.offlineQueue = 0;
+        updateOfflineBanner();
+        const ok = event.data.results.filter(r => r.ok).length;
+        const fail = event.data.results.filter(r => !r.ok).length;
+        let msg = `${ok} registro(s) sincronizado(s)`;
+        if (fail) msg += `, ${fail} com erro`;
+        showToast(msg);
+        if (state.view === 'clock') renderEmployeeView();
+      }
+    });
+  }
+
   try {
     const data = await api('GET', '/api/me');
     state.user = data.user;
     state.pendingCorrections = data.pending_corrections || 0;
     state.pendingCertificates = data.pending_certificates || 0;
     state.view = state.user.role === 'admin' ? 'dashboard' : 'clock';
+    state.offlineQueue = await getOfflineQueueCount();
     await initPush();
     render();
+    if (state.offlineQueue > 0 && navigator.onLine) syncOffline();
   } catch {
     state.user = null;
+    state.offlineQueue = await getOfflineQueueCount();
     render();
+  }
+}
+
+function updateOfflineBanner() {
+  let banner = document.getElementById('offlineBanner');
+  if (state.isOffline || state.offlineQueue > 0) {
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'offlineBanner';
+      banner.className = 'offline-banner';
+      document.body.prepend(banner);
+    }
+    if (state.isOffline) {
+      banner.innerHTML = `<span>Sem conexão — modo offline ativo</span>${state.offlineQueue > 0 ? `<span class="badge badge-warning">${state.offlineQueue} pendente(s)</span>` : ''}`;
+      banner.style.background = 'var(--warning)';
+    } else if (state.offlineQueue > 0) {
+      banner.innerHTML = `<span>Sincronizando ${state.offlineQueue} registro(s)...</span><button class="btn btn-ghost btn-sm" onclick="syncOffline()">Sincronizar</button>`;
+      banner.style.background = 'var(--accent)';
+    }
+  } else if (banner) {
+    banner.remove();
   }
 }
 
@@ -146,8 +231,14 @@ async function init() {
 function render() {
   const app = document.getElementById('app');
   if (!state.user) {
-    app.innerHTML = renderLogin();
-    setupLogin();
+    if (state.isOffline && state.offlineQueue > 0) {
+      app.innerHTML = renderLogin();
+      setupLogin();
+      updateOfflineBanner();
+    } else {
+      app.innerHTML = renderLogin();
+      setupLogin();
+    }
   } else if (state.user.role === 'admin') {
     app.innerHTML = renderHeader() + renderMobileNav() + '<main class="main" id="content"></main><div id="modal"></div>';
     setupHeader();
@@ -157,6 +248,7 @@ function render() {
     setupHeader();
     renderEmployeeView();
   }
+  updateOfflineBanner();
 }
 
 // ─── Login ───
@@ -362,13 +454,51 @@ async function renderEmployeeView() {
         btn.textContent = 'Obtendo localização...';
         try {
           const geo = await getGeolocation();
-          await api('POST', `/api/clock/${btn.dataset.action}`, geo);
-          showToast('Ponto registrado' + (geo.latitude ? ' (com localização)' : ''));
+          const result = await api('POST', `/api/clock/${btn.dataset.action}`, geo);
+          if (result.offline) {
+            showToast('Ponto registrado offline. Será sincronizado automaticamente.');
+          } else {
+            showToast('Ponto registrado' + (geo.latitude ? ' (com localização)' : ''));
+          }
           renderEmployeeView();
-        } catch (err) { showToast(err.message); btn.disabled = false; btn.textContent = btn.textContent.replace('Obtendo localização...', 'Tentar novamente'); renderEmployeeView(); }
+        } catch (err) { showToast(err.message); btn.disabled = false; renderEmployeeView(); }
       });
     });
-  } catch (err) { content.innerHTML = `<div class="empty-state"><p>${esc(err.message)}</p></div>`; }
+  } catch (err) {
+    if (state.isOffline) {
+      content.innerHTML = `
+        <div class="clock-section">
+          <div class="current-time" id="liveClock">${formatTime(new Date())}</div>
+          <div class="current-date">${new Date().toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</div>
+          <div class="status-badge" style="background:var(--warning);color:#fff">Modo Offline</div>
+          <p style="margin:16px 0;font-size:14px;color:var(--text-secondary)">Registre seu ponto normalmente. Os dados serão sincronizados quando a conexão for restaurada.</p>
+          <div class="clock-actions">
+            <button class="clock-btn clock-btn-entry" data-action="entry">Registrar Entrada</button>
+            <button class="clock-btn clock-btn-break" data-action="break_start">Início Intervalo</button>
+            <button class="clock-btn clock-btn-break" data-action="break_end">Fim Intervalo</button>
+            <button class="clock-btn clock-btn-exit" data-action="exit">Registrar Saída</button>
+          </div>
+        </div>`;
+      clearInterval(clockInterval);
+      clockInterval = setInterval(() => {
+        const el = document.getElementById('liveClock');
+        if (el) el.textContent = formatTime(new Date());
+      }, 1000);
+      content.querySelectorAll('[data-action]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.textContent = 'Obtendo localização...';
+          try {
+            const geo = await getGeolocation();
+            await api('POST', `/api/clock/${btn.dataset.action}`, geo);
+            renderEmployeeView();
+          } catch (e) { showToast(e.message); btn.disabled = false; renderEmployeeView(); }
+        });
+      });
+    } else {
+      content.innerHTML = `<div class="empty-state"><p>${esc(err.message)}</p></div>`;
+    }
+  }
 }
 
 async function renderMyRecords() {

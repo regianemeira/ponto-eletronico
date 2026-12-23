@@ -372,3 +372,14 @@ tfoot td { background: var(--surface-alt); border-top: 2px solid var(--border); 
   font-size: 14px; color: var(--accent);
 }
 .install-banner button { flex-shrink: 0; }
+
+/* Offline banner */
+.offline-banner {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 20px; gap: 12px;
+  background: var(--warning); color: #fff;
+  font-size: 13px; font-weight: 500;
+  z-index: 1000;
+}
+.offline-banner .badge { background: rgba(255,255,255,.25); color: #fff; }
+.offline-banner button { color: #fff; border-color: rgba(255,255,255,.4); }
