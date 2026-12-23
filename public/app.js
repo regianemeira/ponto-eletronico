@@ -48,6 +48,16 @@ function showToast(msg) {
   document.body.appendChild(t);
   setTimeout(() => t.remove(), 3000);
 }
+function getGeolocation() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) { resolve({}); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude, accuracy: Math.round(pos.coords.accuracy) }),
+      () => resolve({}),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+  });
+}
 const fieldLabels = { entry: 'Entrada', break_start: 'Início Intervalo', break_end: 'Fim Intervalo', exit_time: 'Saída' };
 function statusBadge(status) {
   const map = { pending: ['Pendente', 'badge-warning'], approved: ['Aprovado', 'badge-success'], rejected: ['Rejeitado', 'badge-danger'] };
@@ -205,6 +215,7 @@ function getNavViews() {
     return [
       ['dashboard', 'Dashboard'], ['employees', 'Funcionários'], ['records', 'Registros'],
       ['reports', 'Relatórios'], ['on_call', 'Sobreaviso'], ['closing', 'Fechamento'],
+      ['geofences', 'Geofencing'], ['clock_logs', 'Localizações'],
       ['admin_corrections', 'Solicitações' + pendingLabel]
     ];
   }
@@ -348,11 +359,13 @@ async function renderEmployeeView() {
     content.querySelectorAll('[data-action]').forEach(btn => {
       btn.addEventListener('click', async () => {
         btn.disabled = true;
+        btn.textContent = 'Obtendo localização...';
         try {
-          await api('POST', `/api/clock/${btn.dataset.action}`);
-          showToast('Ponto registrado');
+          const geo = await getGeolocation();
+          await api('POST', `/api/clock/${btn.dataset.action}`, geo);
+          showToast('Ponto registrado' + (geo.latitude ? ' (com localização)' : ''));
           renderEmployeeView();
-        } catch (err) { showToast(err.message); btn.disabled = false; }
+        } catch (err) { showToast(err.message); btn.disabled = false; btn.textContent = btn.textContent.replace('Obtendo localização...', 'Tentar novamente'); renderEmployeeView(); }
       });
     });
   } catch (err) { content.innerHTML = `<div class="empty-state"><p>${esc(err.message)}</p></div>`; }
@@ -699,6 +712,8 @@ function renderAdminView() {
   else if (state.view === 'reports') renderAdminReports();
   else if (state.view === 'on_call') renderAdminOnCall();
   else if (state.view === 'closing') renderAdminClosing();
+  else if (state.view === 'geofences') renderAdminGeofences();
+  else if (state.view === 'clock_logs') renderAdminClockLogs();
   else if (state.view === 'admin_corrections') renderAdminCorrections();
 }
 
@@ -761,7 +776,10 @@ async function showEmployeeModal(id) {
               <div class="form-group"><label>CH Semanal</label><input type="number" id="empHours" value="${emp ? emp.weekly_hours : 44}" min="1" max="60" required></div>
               <div class="form-group"><label>Hora entrada esperada</label><input type="time" id="empEntryTime" value="${emp ? emp.expected_entry_time || '08:00' : '08:00'}" required></div>
             </div>
-            <div class="form-group"><label>Situação</label><select id="empActive"><option value="1" ${!emp || emp.active ? 'selected' : ''}>Ativo</option><option value="0" ${emp && !emp.active ? 'selected' : ''}>Inativo</option></select></div>
+            <div class="form-row">
+              <div class="form-group"><label>Situação</label><select id="empActive"><option value="1" ${!emp || emp.active ? 'selected' : ''}>Ativo</option><option value="0" ${emp && !emp.active ? 'selected' : ''}>Inativo</option></select></div>
+              <div class="form-group"><label>Geolocalização</label><select id="empGeoReq"><option value="0" ${!emp || !emp.geo_required ? 'selected' : ''}>Opcional</option><option value="1" ${emp && emp.geo_required ? 'selected' : ''}>Obrigatória</option></select></div>
+            </div>
           </div>
           <div class="modal-footer">
             <button type="button" class="btn btn-secondary btn-sm" id="cancelModal">Cancelar</button>
@@ -782,7 +800,8 @@ async function showEmployeeModal(id) {
       role: document.getElementById('empRole').value,
       weekly_hours: +document.getElementById('empHours').value,
       expected_entry_time: document.getElementById('empEntryTime').value,
-      active: +document.getElementById('empActive').value
+      active: +document.getElementById('empActive').value,
+      geo_required: +document.getElementById('empGeoReq').value
     };
     const pin = document.getElementById('empPin').value.trim();
     if (pin) data.pin = pin;
@@ -1424,6 +1443,159 @@ async function renderAdminCorrections() {
   }
 
   loadTab();
+}
+
+// ─── Admin: Geofences ───
+async function renderAdminGeofences() {
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Carregando...</div>';
+  const { geofences } = await api('GET', '/api/geofences');
+
+  let rows = geofences.map(f => `<tr>
+    <td><strong>${esc(f.name)}</strong></td>
+    <td class="mono">${f.latitude.toFixed(6)}</td>
+    <td class="mono">${f.longitude.toFixed(6)}</td>
+    <td>${f.radius}m</td>
+    <td>${f.active ? '<span class="badge badge-success">Ativa</span>' : '<span class="badge badge-danger">Inativa</span>'}</td>
+    <td>
+      <button class="btn btn-ghost btn-sm" data-toggle-fence="${f.id}" data-active="${f.active}">${f.active ? 'Desativar' : 'Ativar'}</button>
+      <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-del-fence="${f.id}">Excluir</button>
+    </td>
+  </tr>`).join('');
+
+  content.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px">
+      <h2 class="section-title" style="margin:0">Geofencing</h2>
+      <button class="btn btn-primary btn-sm" id="addFenceBtn">+ Nova Cerca</button>
+    </div>
+    <p style="font-size:13px;color:var(--text-secondary);margin-bottom:16px">
+      Defina áreas permitidas para registro de ponto. Se houver cercas ativas, funcionários só poderão bater ponto dentro do raio definido.
+    </p>
+    ${geofences.length ? `<div class="table-container"><table>
+      <thead><tr><th>Nome</th><th>Latitude</th><th>Longitude</th><th>Raio</th><th>Status</th><th>Ações</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>` : '<div class="empty-state"><p>Nenhuma cerca cadastrada. Sem cercas, o ponto pode ser registrado de qualquer lugar.</p></div>'}
+    <div style="margin-top:20px;padding:16px;background:var(--surface);border-radius:var(--radius);border:1px solid var(--border)">
+      <h3 style="font-size:14px;font-weight:600;margin-bottom:8px">Como obter coordenadas</h3>
+      <p style="font-size:13px;color:var(--text-secondary)">Abra o Google Maps, clique com botão direito no local desejado e copie as coordenadas (latitude, longitude). O raio define a distância máxima em metros permitida a partir do centro.</p>
+    </div>`;
+
+  document.getElementById('addFenceBtn').addEventListener('click', () => {
+    const modal = document.getElementById('modal');
+    modal.innerHTML = `
+      <div class="modal-overlay" id="fenceOverlay">
+        <div class="modal">
+          <div class="modal-header"><h3>Nova Cerca Virtual</h3><button class="btn btn-ghost btn-sm" id="closeFenceModal">&times;</button></div>
+          <form id="fenceForm">
+            <div class="modal-body">
+              <div class="form-group"><label>Nome do local</label><input type="text" id="fenceName" placeholder="Ex: Escritório Central" required></div>
+              <div class="form-row">
+                <div class="form-group"><label>Latitude</label><input type="number" id="fenceLat" step="any" placeholder="-23.550520" required></div>
+                <div class="form-group"><label>Longitude</label><input type="number" id="fenceLng" step="any" placeholder="-46.633308" required></div>
+              </div>
+              <div class="form-group"><label>Raio (metros)</label><input type="number" id="fenceRadius" value="200" min="50" max="5000" required></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="useMyLocation" style="margin-bottom:12px">Usar minha localização atual</button>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary btn-sm" id="cancelFence">Cancelar</button>
+              <button type="submit" class="btn btn-primary btn-sm">Cadastrar</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    const close = () => { modal.innerHTML = ''; };
+    document.getElementById('closeFenceModal').addEventListener('click', close);
+    document.getElementById('cancelFence').addEventListener('click', close);
+    document.getElementById('fenceOverlay').addEventListener('click', e => { if (e.target.id === 'fenceOverlay') close(); });
+    document.getElementById('useMyLocation').addEventListener('click', async () => {
+      const geo = await getGeolocation();
+      if (geo.latitude) {
+        document.getElementById('fenceLat').value = geo.latitude.toFixed(6);
+        document.getElementById('fenceLng').value = geo.longitude.toFixed(6);
+        showToast('Localização capturada');
+      } else { showToast('Não foi possível obter localização'); }
+    });
+    document.getElementById('fenceForm').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        await api('POST', '/api/geofences', {
+          name: document.getElementById('fenceName').value.trim(),
+          latitude: +document.getElementById('fenceLat').value,
+          longitude: +document.getElementById('fenceLng').value,
+          radius: +document.getElementById('fenceRadius').value
+        });
+        showToast('Cerca cadastrada');
+        close(); renderAdminGeofences();
+      } catch (err) { showToast(err.message); }
+    });
+  });
+
+  content.querySelectorAll('[data-toggle-fence]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      await api('PUT', `/api/geofences/${btn.dataset.toggleFence}`, { active: btn.dataset.active === '1' ? 0 : 1 });
+      showToast('Cerca atualizada');
+      renderAdminGeofences();
+    });
+  });
+  content.querySelectorAll('[data-del-fence]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Excluir esta cerca?')) return;
+      await api('DELETE', `/api/geofences/${btn.dataset.delFence}`);
+      showToast('Cerca excluída');
+      renderAdminGeofences();
+    });
+  });
+}
+
+// ─── Admin: Clock Logs (Locations) ───
+async function renderAdminClockLogs() {
+  const content = document.getElementById('content');
+  const now = new Date();
+  const { employees } = await api('GET', '/api/employees');
+  content.innerHTML = `
+    <h2 class="section-title">Registro de Localizações</h2>
+    <div class="filter-bar">
+      <select id="logEmp"><option value="">Todos</option>${employees.filter(e => e.role !== 'admin').map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select>
+      <input type="date" id="logFrom" value="${formatDate(new Date(now.getFullYear(), now.getMonth(), 1))}">
+      <input type="date" id="logTo" value="${formatDate(now)}">
+      <button class="btn btn-primary btn-sm" id="loadLogs">Consultar</button>
+    </div>
+    <div id="logsTable"><div class="loading">Carregando...</div></div>`;
+
+  const actionLabels = { entry: 'Entrada', break_start: 'Início Intervalo', break_end: 'Fim Intervalo', exit: 'Saída' };
+
+  async function refresh() {
+    const empId = document.getElementById('logEmp').value;
+    const from = document.getElementById('logFrom').value;
+    const to = document.getElementById('logTo').value;
+    let url = `/api/clock-logs?date_from=${from}&date_to=${to}`;
+    if (empId) url += `&employee_id=${empId}`;
+    const { logs } = await api('GET', url);
+    const container = document.getElementById('logsTable');
+    if (!logs.length) { container.innerHTML = '<div class="empty-state"><p>Nenhum registro de localização encontrado.</p></div>'; return; }
+    let rows = logs.map(l => {
+      const hasGeo = l.latitude != null;
+      const mapLink = hasGeo ? `<a href="https://maps.google.com/?q=${l.latitude},${l.longitude}" target="_blank" rel="noopener" class="link" title="Abrir no mapa">${l.latitude.toFixed(5)}, ${l.longitude.toFixed(5)}</a>` : '<span style="color:var(--text-secondary)">Sem localização</span>';
+      return `<tr>
+        <td>${esc(l.employee_name)}</td>
+        <td>${formatDateBR(l.date)}</td>
+        <td class="mono">${l.time}</td>
+        <td>${actionLabels[l.action] || l.action}</td>
+        <td>${mapLink}</td>
+        <td>${hasGeo ? `${l.accuracy}m` : '-'}</td>
+      </tr>`;
+    }).join('');
+    container.innerHTML = `
+      <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">${logs.length} registro(s) encontrado(s). ${logs.filter(l => l.latitude).length} com localização.</p>
+      <div class="table-container"><table>
+        <thead><tr><th>Funcionário</th><th>Data</th><th>Hora</th><th>Ação</th><th>Localização</th><th>Precisão</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+  }
+
+  document.getElementById('loadLogs').addEventListener('click', refresh);
+  document.querySelectorAll('#logEmp, #logFrom, #logTo').forEach(el => el.addEventListener('change', refresh));
+  refresh();
 }
 
 // ─── PWA Install Prompt ───

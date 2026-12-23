@@ -158,6 +158,35 @@ function init() {
       FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_push_employee ON push_subscriptions(employee_id);
+
+    CREATE TABLE IF NOT EXISTS clock_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      record_id INTEGER,
+      action TEXT NOT NULL,
+      time TEXT NOT NULL,
+      date TEXT NOT NULL,
+      latitude REAL,
+      longitude REAL,
+      accuracy REAL,
+      address TEXT,
+      ip_address TEXT,
+      user_agent TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+      FOREIGN KEY (record_id) REFERENCES records(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_clock_logs_employee ON clock_logs(employee_id, date);
+
+    CREATE TABLE IF NOT EXISTS geofences (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      latitude REAL NOT NULL,
+      longitude REAL NOT NULL,
+      radius INTEGER NOT NULL DEFAULT 200,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Migrations for existing tables
@@ -165,6 +194,8 @@ function init() {
   catch { db.exec("ALTER TABLE records ADD COLUMN signed INTEGER NOT NULL DEFAULT 0; ALTER TABLE records ADD COLUMN signed_at TEXT;"); }
   try { db.prepare("SELECT expected_entry_time FROM employees LIMIT 1").get(); }
   catch { db.exec("ALTER TABLE employees ADD COLUMN expected_entry_time TEXT NOT NULL DEFAULT '08:00';"); }
+  try { db.prepare("SELECT geo_required FROM employees LIMIT 1").get(); }
+  catch { db.exec("ALTER TABLE employees ADD COLUMN geo_required INTEGER NOT NULL DEFAULT 0;"); }
 
   const count = db.prepare('SELECT COUNT(*) as c FROM employees').get().c;
   if (count === 0) {
@@ -179,15 +210,15 @@ function init() {
 // ─── Employees ───
 
 function getEmployees() {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees ORDER BY name').all();
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, geo_required, active, created_at FROM employees ORDER BY name').all();
 }
 
 function getEmployee(id) {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees WHERE id = ?').get(id);
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, geo_required, active, created_at FROM employees WHERE id = ?').get(id);
 }
 
 function getActiveEmployees() {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees WHERE active = 1 ORDER BY name').all();
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, geo_required, active, created_at FROM employees WHERE active = 1 ORDER BY name').all();
 }
 
 function authenticate(email, pin) {
@@ -198,24 +229,25 @@ function authenticate(email, pin) {
   return safe;
 }
 
-function createEmployee({ name, email, pin, role, weekly_hours, expected_entry_time }) {
+function createEmployee({ name, email, pin, role, weekly_hours, expected_entry_time, geo_required }) {
   const hash = bcrypt.hashSync(pin, 10);
   const result = getDb().prepare(`
-    INSERT INTO employees (name, email, pin_hash, role, weekly_hours, expected_entry_time) VALUES (?, ?, ?, ?, ?, ?)
-  `).run(name, email, hash, role || 'employee', weekly_hours || 44, expected_entry_time || '08:00');
+    INSERT INTO employees (name, email, pin_hash, role, weekly_hours, expected_entry_time, geo_required) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(name, email, hash, role || 'employee', weekly_hours || 44, expected_entry_time || '08:00', geo_required ? 1 : 0);
   return getEmployee(result.lastInsertRowid);
 }
 
-function updateEmployee(id, { name, email, pin, role, weekly_hours, expected_entry_time, active }) {
+function updateEmployee(id, { name, email, pin, role, weekly_hours, expected_entry_time, geo_required, active }) {
   const emp = getDb().prepare('SELECT * FROM employees WHERE id = ?').get(id);
   if (!emp) return null;
+  const geoReq = geo_required != null ? (geo_required ? 1 : 0) : emp.geo_required;
   if (pin) {
     const hash = bcrypt.hashSync(pin, 10);
-    getDb().prepare(`UPDATE employees SET name=?, email=?, pin_hash=?, role=?, weekly_hours=?, expected_entry_time=?, active=? WHERE id=?`)
-      .run(name || emp.name, email || emp.email, hash, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, active ?? emp.active, id);
+    getDb().prepare(`UPDATE employees SET name=?, email=?, pin_hash=?, role=?, weekly_hours=?, expected_entry_time=?, geo_required=?, active=? WHERE id=?`)
+      .run(name || emp.name, email || emp.email, hash, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, geoReq, active ?? emp.active, id);
   } else {
-    getDb().prepare(`UPDATE employees SET name=?, email=?, role=?, weekly_hours=?, expected_entry_time=?, active=? WHERE id=?`)
-      .run(name || emp.name, email || emp.email, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, active ?? emp.active, id);
+    getDb().prepare(`UPDATE employees SET name=?, email=?, role=?, weekly_hours=?, expected_entry_time=?, geo_required=?, active=? WHERE id=?`)
+      .run(name || emp.name, email || emp.email, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, geoReq, active ?? emp.active, id);
   }
   return getEmployee(id);
 }
@@ -277,29 +309,58 @@ function hasOddPunch(employee_id) {
   return false;
 }
 
-function clockAction(employee_id, action) {
+function clockAction(employee_id, action, geo) {
   const today = new Date().toISOString().slice(0, 10);
   const now = new Date().toTimeString().slice(0, 5);
   let rec = getTodayRecord(employee_id);
 
+  // Geofence check if employee requires geo
+  const emp = getEmployee(employee_id);
+  if (emp && emp.geo_required && (!geo || geo.latitude == null)) {
+    return { error: 'Localização obrigatória para registrar ponto' };
+  }
+  if (geo && geo.latitude != null) {
+    const fences = getGeofences().filter(f => f.active);
+    if (fences.length > 0) {
+      const inside = fences.some(f => haversineDistance(geo.latitude, geo.longitude, f.latitude, f.longitude) <= f.radius);
+      if (!inside) {
+        return { error: 'Você está fora da área permitida para registrar ponto', geo_blocked: true };
+      }
+    }
+  }
+
+  let result;
   switch (action) {
     case 'entry':
       if (rec) return { error: 'Já existe registro para hoje' };
-      return createRecord({ employee_id, date: today, entry: now });
+      result = createRecord({ employee_id, date: today, entry: now });
+      break;
     case 'break_start':
       if (!rec || !rec.entry || rec.break_start) return { error: 'Ação inválida' };
-      return updateRecord(rec.id, { break_start: now });
+      result = updateRecord(rec.id, { break_start: now });
+      break;
     case 'break_end':
       if (!rec || !rec.break_start || rec.break_end) return { error: 'Ação inválida' };
-      return updateRecord(rec.id, { break_end: now });
+      result = updateRecord(rec.id, { break_end: now });
+      break;
     case 'exit':
       if (!rec || !rec.entry || rec.exit_time) return { error: 'Ação inválida' };
       const updates = { exit_time: now };
       if (rec.break_start && !rec.break_end) updates.break_end = now;
-      return updateRecord(rec.id, updates);
+      result = updateRecord(rec.id, updates);
+      break;
     default:
       return { error: 'Ação desconhecida' };
   }
+
+  if (result && !result.error) {
+    createClockLog({
+      employee_id, record_id: result.id, action, time: now, date: today,
+      latitude: geo?.latitude, longitude: geo?.longitude, accuracy: geo?.accuracy,
+      ip_address: geo?.ip_address, user_agent: geo?.user_agent
+    });
+  }
+  return result;
 }
 
 // ─── Correction Requests ───
@@ -649,6 +710,57 @@ function calculateMonthSummary(employee_id, month, year) {
   };
 }
 
+// ─── Clock Logs (Geolocation) ───
+
+function createClockLog({ employee_id, record_id, action, time, date, latitude, longitude, accuracy, ip_address, user_agent }) {
+  getDb().prepare(`
+    INSERT INTO clock_logs (employee_id, record_id, action, time, date, latitude, longitude, accuracy, ip_address, user_agent)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(employee_id, record_id || null, action, time, date, latitude || null, longitude || null, accuracy || null, ip_address || null, user_agent || null);
+}
+
+function getClockLogs({ employee_id, date_from, date_to } = {}) {
+  let sql = `SELECT cl.*, e.name as employee_name FROM clock_logs cl JOIN employees e ON cl.employee_id = e.id WHERE 1=1`;
+  const params = [];
+  if (employee_id) { sql += ' AND cl.employee_id = ?'; params.push(employee_id); }
+  if (date_from) { sql += ' AND cl.date >= ?'; params.push(date_from); }
+  if (date_to) { sql += ' AND cl.date <= ?'; params.push(date_to); }
+  sql += ' ORDER BY cl.date DESC, cl.time DESC';
+  return getDb().prepare(sql).all(...params);
+}
+
+// ─── Geofences ───
+
+function getGeofences() {
+  return getDb().prepare('SELECT * FROM geofences ORDER BY name').all();
+}
+
+function createGeofence({ name, latitude, longitude, radius }) {
+  const result = getDb().prepare('INSERT INTO geofences (name, latitude, longitude, radius) VALUES (?, ?, ?, ?)').run(name, latitude, longitude, radius || 200);
+  return getDb().prepare('SELECT * FROM geofences WHERE id = ?').get(result.lastInsertRowid);
+}
+
+function updateGeofence(id, { name, latitude, longitude, radius, active }) {
+  const fence = getDb().prepare('SELECT * FROM geofences WHERE id = ?').get(id);
+  if (!fence) return null;
+  getDb().prepare('UPDATE geofences SET name=?, latitude=?, longitude=?, radius=?, active=? WHERE id=?')
+    .run(name ?? fence.name, latitude ?? fence.latitude, longitude ?? fence.longitude, radius ?? fence.radius, active != null ? (active ? 1 : 0) : fence.active, id);
+  return getDb().prepare('SELECT * FROM geofences WHERE id = ?').get(id);
+}
+
+function deleteGeofence(id) {
+  getDb().prepare('DELETE FROM geofences WHERE id = ?').run(id);
+}
+
+function haversineDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 // ─── Push Subscriptions ───
 
 function savePushSubscription(employee_id, subscription) {
@@ -690,5 +802,7 @@ module.exports = {
   createOnCallEntry, getOnCallEntry, getOnCallEntries, updateOnCallEntry, deleteOnCallEntry,
   getMonthlyClosing, getMonthlyClosings, upsertMonthlyClosing, getPreviousHourBankBalance,
   calcMinutesFromTimes, calculateMonthSummary,
+  createClockLog, getClockLogs,
+  getGeofences, createGeofence, updateGeofence, deleteGeofence, haversineDistance,
   savePushSubscription, removePushSubscription, getPushSubscriptions, getAdminPushSubscriptions
 };

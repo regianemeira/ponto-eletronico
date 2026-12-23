@@ -96,7 +96,13 @@ app.get('/api/clock/status', requireAuth, (req, res) => {
 });
 
 app.post('/api/clock/:action', requireAuth, (req, res) => {
-  const result = db.clockAction(req.session.user.id, req.params.action);
+  const { latitude, longitude, accuracy } = req.body || {};
+  const geo = {
+    latitude, longitude, accuracy,
+    ip_address: req.ip,
+    user_agent: req.get('User-Agent')
+  };
+  const result = db.clockAction(req.session.user.id, req.params.action, geo);
   if (result.error) return res.status(400).json(result);
   res.json({ record: result });
 });
@@ -458,6 +464,40 @@ app.post('/api/closings/close-all', requireAdmin, (req, res) => {
     results.push(closing);
   }
   res.json({ closings: results });
+});
+
+// ─── Geofences ───
+
+app.get('/api/geofences', requireAdmin, (req, res) => {
+  res.json({ geofences: db.getGeofences() });
+});
+
+app.post('/api/geofences', requireAdmin, (req, res) => {
+  const { name, latitude, longitude, radius } = req.body;
+  if (!name || latitude == null || longitude == null) {
+    return res.status(400).json({ error: 'Nome e coordenadas são obrigatórios' });
+  }
+  const fence = db.createGeofence({ name, latitude: +latitude, longitude: +longitude, radius: +radius || 200 });
+  res.status(201).json({ geofence: fence });
+});
+
+app.put('/api/geofences/:id', requireAdmin, (req, res) => {
+  const fence = db.updateGeofence(+req.params.id, req.body);
+  if (!fence) return res.status(404).json({ error: 'Geofence não encontrada' });
+  res.json({ geofence: fence });
+});
+
+app.delete('/api/geofences/:id', requireAdmin, (req, res) => {
+  db.deleteGeofence(+req.params.id);
+  res.json({ ok: true });
+});
+
+// ─── Clock Logs ───
+
+app.get('/api/clock-logs', requireAdmin, (req, res) => {
+  const { employee_id, date_from, date_to } = req.query;
+  const logs = db.getClockLogs({ employee_id: employee_id ? +employee_id : undefined, date_from, date_to });
+  res.json({ logs });
 });
 
 // ─── Push Notifications ───
