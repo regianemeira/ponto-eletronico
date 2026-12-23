@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ponto-v4';
+const CACHE_NAME = 'ponto-v5';
 const STATIC_ASSETS = [
   '/',
   '/style.css',
