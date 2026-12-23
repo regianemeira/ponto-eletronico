@@ -8,6 +8,7 @@ services:
     environment:
       - SESSION_SECRET=${SESSION_SECRET:-mude-este-secret-em-producao}
       - DB_PATH=/data/ponto.db
+      - UPLOADS_DIR=/data/uploads
     restart: unless-stopped
 
 volumes:

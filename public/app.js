@@ -7,24 +7,19 @@ async function api(method, url, body) {
   if (!res.ok) throw new Error(data.error || 'Erro na requisição');
   return data;
 }
+async function apiForm(url, formData) {
+  const res = await fetch(url, { method: 'POST', body: formData, credentials: 'same-origin' });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Erro na requisição');
+  return data;
+}
 
 // ─── Helpers ───
-function esc(str) {
-  const d = document.createElement('div');
-  d.textContent = str;
-  return d.innerHTML;
-}
-function formatDateBR(str) {
-  if (!str) return '-';
-  const [y, m, d] = str.split('-');
-  return `${d}/${m}/${y}`;
-}
-function formatDate(d) {
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-}
-function formatTime(d) {
-  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
-}
+function esc(str) { const d = document.createElement('div'); d.textContent = str; return d.innerHTML; }
+function formatDateBR(str) { if (!str) return '-'; const [y, m, d] = str.split('-'); return `${d}/${m}/${y}`; }
+function formatDate(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function formatTime(d) { return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0'); }
+function formatDateTimeBR(str) { if (!str) return '-'; const d = new Date(str); return d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); }
 function calcMinutes(entry, breakStart, breakEnd, exit) {
   if (!entry || !exit) return null;
   const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
@@ -53,15 +48,23 @@ function showToast(msg) {
   document.body.appendChild(t);
   setTimeout(() => t.remove(), 3000);
 }
+const fieldLabels = { entry: 'Entrada', break_start: 'Início Intervalo', break_end: 'Fim Intervalo', exit_time: 'Saída' };
+function statusBadge(status) {
+  const map = { pending: ['Pendente', 'badge-warning'], approved: ['Aprovado', 'badge-success'], rejected: ['Rejeitado', 'badge-danger'] };
+  const [label, cls] = map[status] || ['?', 'badge-info'];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
 
 // ─── State ───
-let state = { user: null, view: 'clock' };
+let state = { user: null, view: 'clock', pendingCorrections: 0, pendingCertificates: 0 };
 
 // ─── Init ───
 async function init() {
   try {
     const data = await api('GET', '/api/me');
     state.user = data.user;
+    state.pendingCorrections = data.pending_corrections || 0;
+    state.pendingCertificates = data.pending_certificates || 0;
     state.view = state.user.role === 'admin' ? 'employees' : 'clock';
     render();
   } catch {
@@ -81,7 +84,7 @@ function render() {
     setupHeader();
     renderAdminView();
   } else {
-    app.innerHTML = renderHeader() + renderMobileNav() + '<main class="main" id="content"></main>';
+    app.innerHTML = renderHeader() + renderMobileNav() + '<main class="main" id="content"></main><div id="modal"></div>';
     setupHeader();
     renderEmployeeView();
   }
@@ -135,13 +138,26 @@ function setupLogin() {
 }
 
 // ─── Header ───
+function getNavViews() {
+  const isAdmin = state.user.role === 'admin';
+  const totalPending = state.pendingCorrections + state.pendingCertificates;
+  if (isAdmin) {
+    const pendingLabel = totalPending > 0 ? ` <span class="nav-badge">${totalPending}</span>` : '';
+    return [
+      ['employees', 'Funcionários'], ['records', 'Registros'], ['reports', 'Relatórios'],
+      ['admin_corrections', 'Solicitações' + pendingLabel]
+    ];
+  }
+  return [
+    ['clock', 'Ponto'], ['myrecords', 'Meus Registros'],
+    ['corrections', 'Correções'], ['certificates', 'Atestados'], ['timesheet', 'Folha de Ponto']
+  ];
+}
+
 function renderHeader() {
   const u = state.user;
   const initials = u.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase();
-  const isAdmin = u.role === 'admin';
-  const views = isAdmin
-    ? [['employees', 'Funcionários'], ['records', 'Registros'], ['reports', 'Relatórios']]
-    : [['clock', 'Ponto'], ['myrecords', 'Meus Registros']];
+  const views = getNavViews();
   const navBtns = views.map(([v, label]) =>
     `<button data-view="${v}" class="${state.view === v ? 'active' : ''}">${label}</button>`
   ).join('');
@@ -164,10 +180,7 @@ function renderHeader() {
     </header>`;
 }
 function renderMobileNav() {
-  const isAdmin = state.user.role === 'admin';
-  const views = isAdmin
-    ? [['employees', 'Funcionários'], ['records', 'Registros'], ['reports', 'Relatórios']]
-    : [['clock', 'Ponto'], ['myrecords', 'Meus Registros']];
+  const views = getNavViews();
   const btns = views.map(([v, label]) =>
     `<button data-view="${v}" class="${state.view === v ? 'active' : ''}">${label}</button>`
   ).join('');
@@ -191,12 +204,20 @@ function setupHeader() {
 let clockInterval;
 async function renderEmployeeView() {
   if (state.view === 'myrecords') { renderMyRecords(); return; }
+  if (state.view === 'corrections') { renderMyCorrections(); return; }
+  if (state.view === 'certificates') { renderMyCertificates(); return; }
+  if (state.view === 'timesheet') { renderMyTimesheet(); return; }
   const content = document.getElementById('content');
   content.innerHTML = '<div class="loading">Carregando...</div>';
   try {
-    const { record } = await api('GET', '/api/clock/status');
+    const { record, odd_punch } = await api('GET', '/api/clock/status');
     const rec = record;
-    let statusHtml = '', buttonsHtml = '';
+    let statusHtml = '', buttonsHtml = '', oddWarning = '';
+    if (odd_punch) {
+      oddWarning = `<div class="alert alert-warning">
+        <strong>Batida ímpar detectada!</strong> Você tem um registro pendente. Complete sua jornada para evitar inconsistências.
+      </div>`;
+    }
     if (!rec) {
       statusHtml = '<div class="status-badge status-off">Aguardando registro</div>';
       buttonsHtml = '<button class="clock-btn clock-btn-entry" data-action="entry">Registrar Entrada</button>';
@@ -216,12 +237,10 @@ async function renderEmployeeView() {
     const now = new Date();
     const nowStr = now.toTimeString().slice(0, 5);
     const todayMins = rec ? calcMinutes(rec.entry, rec.break_start, rec.break_end, rec.exit_time || nowStr) : 0;
-
     const weekStart = new Date(now);
     weekStart.setDate(now.getDate() - ((now.getDay() || 7) - 1));
     const { records: weekRecs } = await api('GET', `/api/my-records?date_from=${formatDate(weekStart)}&date_to=${formatDate(now)}`);
     const weekMins = weekRecs.filter(r => r.exit_time).reduce((s, r) => s + (calcMinutes(r.entry, r.break_start, r.break_end, r.exit_time) || 0), 0);
-
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const { records: monthRecs } = await api('GET', `/api/my-records?date_from=${formatDate(monthStart)}&date_to=${formatDate(now)}`);
     const doneMonth = monthRecs.filter(r => r.exit_time);
@@ -231,6 +250,7 @@ async function renderEmployeeView() {
     const balance = monthMins - monthExp;
 
     content.innerHTML = `
+      ${oddWarning}
       <div class="clock-section">
         <div class="current-time" id="liveClock">${formatTime(now)}</div>
         <div class="current-date">${now.toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</div>
@@ -303,6 +323,7 @@ async function renderMyRecords() {
         <td class="mono">${r.break_end || '-'}</td><td class="mono">${r.exit_time || '-'}</td>
         <td class="mono">${minutesToStr(mins)}</td>
         <td>${diff != null ? `<span class="badge ${diff >= 0 ? 'badge-success' : 'badge-danger'}">${diff >= 0 ? '+' : ''}${minutesToStr(diff)}</span>` : '-'}</td>
+        <td><button class="btn btn-ghost btn-sm" data-correction="${r.id}" data-date="${r.date}" data-entry="${r.entry || ''}" data-break_start="${r.break_start || ''}" data-break_end="${r.break_end || ''}" data-exit_time="${r.exit_time || ''}">Solicitar Correção</button></td>
       </tr>`;
     });
     const bal = totalMins - totalExp;
@@ -313,12 +334,290 @@ async function renderMyRecords() {
         <div class="stat-card"><div class="stat-card-label">Saldo</div><div class="stat-card-value" style="color:${bal >= 0 ? 'var(--success)' : 'var(--danger)'}">${bal >= 0 ? '+' : ''}${minutesToStr(bal)}</div></div>
       </div>
       <div class="table-container"><table>
-        <thead><tr><th>Data</th><th>Dia</th><th>Entrada</th><th>Int. Início</th><th>Int. Fim</th><th>Saída</th><th>Total</th><th>Saldo</th></tr></thead>
+        <thead><tr><th>Data</th><th>Dia</th><th>Entrada</th><th>Int. Início</th><th>Int. Fim</th><th>Saída</th><th>Total</th><th>Saldo</th><th>Ações</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`;
+
+    container.querySelectorAll('[data-correction]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        showCorrectionModal({
+          record_id: +btn.dataset.correction,
+          date: btn.dataset.date,
+          entry: btn.dataset.entry,
+          break_start: btn.dataset.break_start,
+          break_end: btn.dataset.break_end,
+          exit_time: btn.dataset.exit_time
+        });
+      });
+    });
   }
   document.getElementById('myMonth').addEventListener('change', refresh);
   document.getElementById('myYear').addEventListener('change', refresh);
+  refresh();
+}
+
+// ─── Correction Request Modal ───
+function showCorrectionModal(rec) {
+  const modal = document.getElementById('modal');
+  modal.innerHTML = `
+    <div class="modal-overlay" id="corrOverlay">
+      <div class="modal">
+        <div class="modal-header"><h3>Solicitar Correção de Batida</h3><button class="btn btn-ghost btn-sm" id="closeCorrModal">&times;</button></div>
+        <form id="corrForm">
+          <div class="modal-body">
+            <p style="font-size:13px;color:var(--text-secondary);margin-bottom:16px">Data: <strong>${formatDateBR(rec.date)}</strong></p>
+            <div class="form-group">
+              <label>Campo a corrigir</label>
+              <select id="corrField">
+                <option value="entry">Entrada (atual: ${rec.entry || '-'})</option>
+                <option value="break_start">Início Intervalo (atual: ${rec.break_start || '-'})</option>
+                <option value="break_end">Fim Intervalo (atual: ${rec.break_end || '-'})</option>
+                <option value="exit_time">Saída (atual: ${rec.exit_time || '-'})</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Novo horário</label>
+              <input type="time" id="corrNewValue" required>
+            </div>
+            <div class="form-group">
+              <label>Motivo da correção</label>
+              <textarea id="corrReason" rows="3" style="width:100%;padding:10px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);font-family:var(--font);font-size:14px;background:var(--bg);color:var(--text);resize:vertical" required placeholder="Explique o motivo da correção..."></textarea>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" id="cancelCorrModal">Cancelar</button>
+            <button type="submit" class="btn btn-primary btn-sm">Enviar Solicitação</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  const close = () => { modal.innerHTML = ''; };
+  document.getElementById('closeCorrModal').addEventListener('click', close);
+  document.getElementById('cancelCorrModal').addEventListener('click', close);
+  document.getElementById('corrOverlay').addEventListener('click', e => { if (e.target.id === 'corrOverlay') close(); });
+  document.getElementById('corrForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const field = document.getElementById('corrField').value;
+    try {
+      await api('POST', '/api/corrections', {
+        record_id: rec.record_id, date: rec.date, field,
+        old_value: rec[field] || null,
+        new_value: document.getElementById('corrNewValue').value,
+        reason: document.getElementById('corrReason').value.trim()
+      });
+      showToast('Solicitação enviada');
+      close();
+    } catch (err) { showToast(err.message); }
+  });
+}
+
+// ─── My Corrections ───
+async function renderMyCorrections() {
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Carregando...</div>';
+  const { corrections } = await api('GET', '/api/corrections');
+  if (!corrections.length) {
+    content.innerHTML = `<h2 class="section-title">Minhas Correções</h2>
+      <div class="empty-state"><p>Nenhuma solicitação de correção.</p><p style="font-size:12px;margin-top:8px">Vá em "Meus Registros" para solicitar correções.</p></div>`;
+    return;
+  }
+  let rows = corrections.map(c => `<tr>
+    <td>${formatDateBR(c.date)}</td>
+    <td>${fieldLabels[c.field] || c.field}</td>
+    <td class="mono">${c.old_value || '-'}</td>
+    <td class="mono">${c.new_value}</td>
+    <td>${esc(c.reason)}</td>
+    <td>${statusBadge(c.status)}</td>
+    <td>${c.admin_notes ? esc(c.admin_notes) : '-'}</td>
+    <td>${formatDateTimeBR(c.created_at)}</td>
+  </tr>`).join('');
+  content.innerHTML = `
+    <h2 class="section-title">Minhas Correções</h2>
+    <div class="table-container"><table>
+      <thead><tr><th>Data</th><th>Campo</th><th>Valor Atual</th><th>Novo Valor</th><th>Motivo</th><th>Status</th><th>Obs. Admin</th><th>Enviado em</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+}
+
+// ─── My Certificates ───
+async function renderMyCertificates() {
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Carregando...</div>';
+  const { certificates } = await api('GET', '/api/certificates');
+  let rows = certificates.map(c => `<tr>
+    <td>${formatDateBR(c.date_from)} a ${formatDateBR(c.date_to)}</td>
+    <td>${c.days} dia${c.days > 1 ? 's' : ''}</td>
+    <td>${esc(c.doctor_name || '-')}</td>
+    <td>${esc(c.crm || '-')}</td>
+    <td>${c.file_name ? `<a href="/uploads/${esc(c.file_path)}" target="_blank" class="link">${esc(c.file_name)}</a>` : '-'}</td>
+    <td>${statusBadge(c.status)}</td>
+    <td>${c.admin_notes ? esc(c.admin_notes) : '-'}</td>
+    <td>${formatDateTimeBR(c.created_at)}</td>
+  </tr>`).join('');
+  content.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px">
+      <h2 class="section-title" style="margin:0">Meus Atestados</h2>
+      <button class="btn btn-primary btn-sm" id="addCertBtn">+ Novo Atestado</button>
+    </div>
+    ${certificates.length ? `<div class="table-container"><table>
+      <thead><tr><th>Período</th><th>Dias</th><th>Médico</th><th>CRM</th><th>Arquivo</th><th>Status</th><th>Obs. Admin</th><th>Enviado em</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>` : '<div class="empty-state"><p>Nenhum atestado enviado.</p></div>'}`;
+  document.getElementById('addCertBtn').addEventListener('click', () => showCertificateModal());
+}
+
+function showCertificateModal() {
+  const modal = document.getElementById('modal');
+  modal.innerHTML = `
+    <div class="modal-overlay" id="certOverlay">
+      <div class="modal">
+        <div class="modal-header"><h3>Enviar Atestado Médico</h3><button class="btn btn-ghost btn-sm" id="closeCertModal">&times;</button></div>
+        <form id="certForm" enctype="multipart/form-data">
+          <div class="modal-body">
+            <div class="form-row">
+              <div class="form-group"><label>Data início</label><input type="date" id="certFrom" required></div>
+              <div class="form-group"><label>Data fim</label><input type="date" id="certTo" required></div>
+              <div class="form-group"><label>Dias</label><input type="number" id="certDays" min="1" required></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Nome do médico</label><input type="text" id="certDoctor" placeholder="Dr(a). ..."></div>
+              <div class="form-group"><label>CRM</label><input type="text" id="certCRM" placeholder="CRM/UF 00000"></div>
+            </div>
+            <div class="form-group"><label>Descrição / CID</label><textarea id="certDesc" rows="2" style="width:100%;padding:10px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);font-family:var(--font);font-size:14px;background:var(--bg);color:var(--text);resize:vertical" placeholder="Opcional"></textarea></div>
+            <div class="form-group">
+              <label>Arquivo do atestado (PDF, imagem)</label>
+              <input type="file" id="certFile" accept=".pdf,.jpg,.jpeg,.png,.gif,.doc,.docx" style="font-size:13px">
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" id="cancelCertModal">Cancelar</button>
+            <button type="submit" class="btn btn-primary btn-sm">Enviar Atestado</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  const close = () => { modal.innerHTML = ''; };
+  document.getElementById('closeCertModal').addEventListener('click', close);
+  document.getElementById('cancelCertModal').addEventListener('click', close);
+  document.getElementById('certOverlay').addEventListener('click', e => { if (e.target.id === 'certOverlay') close(); });
+
+  document.getElementById('certFrom').addEventListener('change', () => {
+    const from = document.getElementById('certFrom').value;
+    const to = document.getElementById('certTo').value;
+    if (from && to) {
+      const diff = Math.ceil((new Date(to) - new Date(from)) / 86400000) + 1;
+      if (diff > 0) document.getElementById('certDays').value = diff;
+    }
+  });
+  document.getElementById('certTo').addEventListener('change', () => {
+    const from = document.getElementById('certFrom').value;
+    const to = document.getElementById('certTo').value;
+    if (from && to) {
+      const diff = Math.ceil((new Date(to) - new Date(from)) / 86400000) + 1;
+      if (diff > 0) document.getElementById('certDays').value = diff;
+    }
+  });
+
+  document.getElementById('certForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData();
+    fd.append('date_from', document.getElementById('certFrom').value);
+    fd.append('date_to', document.getElementById('certTo').value);
+    fd.append('days', document.getElementById('certDays').value);
+    fd.append('doctor_name', document.getElementById('certDoctor').value.trim());
+    fd.append('crm', document.getElementById('certCRM').value.trim());
+    fd.append('description', document.getElementById('certDesc').value.trim());
+    const file = document.getElementById('certFile').files[0];
+    if (file) fd.append('file', file);
+    try {
+      await apiForm('/api/certificates', fd);
+      showToast('Atestado enviado');
+      close();
+      renderMyCertificates();
+    } catch (err) { showToast(err.message); }
+  });
+}
+
+// ─── My Timesheet ───
+async function renderMyTimesheet() {
+  const content = document.getElementById('content');
+  const now = new Date();
+  content.innerHTML = `
+    <h2 class="section-title">Folha de Ponto</h2>
+    <div class="filter-bar">
+      <label style="font-size:13px;font-weight:500">Mês:</label>
+      <select id="tsMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i}" ${i === now.getMonth() ? 'selected' : ''}>${getMonthName(i)}</option>`).join('')}</select>
+      <select id="tsYear">${[now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1].map(y => `<option value="${y}" ${y === now.getFullYear() ? 'selected' : ''}>${y}</option>`).join('')}</select>
+    </div>
+    <div id="tsContent"><div class="loading">Carregando...</div></div>`;
+
+  async function refresh() {
+    const m = +document.getElementById('tsMonth').value;
+    const y = +document.getElementById('tsYear').value;
+    const start = `${y}-${String(m + 1).padStart(2, '0')}-01`;
+    const end = formatDate(new Date(y, m + 1, 0));
+    const [recData, sigData] = await Promise.all([
+      api('GET', `/api/my-records?date_from=${start}&date_to=${end}`),
+      api('GET', `/api/timesheet/signature?month=${m + 1}&year=${y}`)
+    ]);
+    const records = recData.records;
+    records.sort((a, b) => a.date < b.date ? -1 : 1);
+    const signature = sigData.signature;
+    const dailyExp = (state.user.weekly_hours || 44) / 5 * 60;
+    let totalMins = 0, totalExp = 0;
+    const container = document.getElementById('tsContent');
+
+    let rows = '';
+    records.forEach(r => {
+      const mins = calcMinutes(r.entry, r.break_start, r.break_end, r.exit_time);
+      if (mins != null) { totalMins += mins; totalExp += dailyExp; }
+      rows += `<tr>
+        <td>${formatDateBR(r.date)}</td><td>${getDayOfWeek(r.date)}</td>
+        <td class="mono">${r.entry || '-'}</td><td class="mono">${r.break_start || '-'}</td>
+        <td class="mono">${r.break_end || '-'}</td><td class="mono">${r.exit_time || '-'}</td>
+        <td class="mono">${minutesToStr(mins)}</td>
+      </tr>`;
+    });
+    const bal = totalMins - totalExp;
+
+    let signSection = '';
+    if (signature) {
+      signSection = `<div class="alert alert-success">
+        <strong>Folha assinada</strong> em ${formatDateTimeBR(signature.signed_at)}
+      </div>`;
+    } else {
+      signSection = `<div class="sign-section">
+        <p style="font-size:14px;margin-bottom:12px">Ao assinar, você confirma que os registros acima estão corretos para <strong>${getMonthName(m)} de ${y}</strong>.</p>
+        <button class="btn btn-primary" id="signBtn">Assinar Folha de Ponto</button>
+      </div>`;
+    }
+
+    container.innerHTML = `
+      <div class="timesheet-header">
+        <h3>Folha de Ponto — ${getMonthName(m)} de ${y}</h3>
+        <p>${esc(state.user.name)} &middot; ${state.user.weekly_hours || 44}h semanais</p>
+      </div>
+      ${records.length ? `<div class="table-container" style="margin-bottom:16px"><table>
+        <thead><tr><th>Data</th><th>Dia</th><th>Entrada</th><th>Int. Início</th><th>Int. Fim</th><th>Saída</th><th>Total</th></tr></thead>
+        <tbody>${rows}</tbody>
+        <tfoot><tr><td colspan="6" style="text-align:right;font-weight:600">Total:</td><td class="mono" style="font-weight:600">${minutesToStr(totalMins)}</td></tr>
+        <tr><td colspan="6" style="text-align:right;font-weight:600">Saldo:</td><td class="mono" style="font-weight:600;color:${bal >= 0 ? 'var(--success)' : 'var(--danger)'}">${bal >= 0 ? '+' : ''}${minutesToStr(bal)}</td></tr></tfoot>
+      </table></div>` : '<div class="empty-state" style="margin-bottom:16px"><p>Nenhum registro neste período.</p></div>'}
+      ${signSection}`;
+
+    if (!signature && document.getElementById('signBtn')) {
+      document.getElementById('signBtn').addEventListener('click', async () => {
+        if (!confirm(`Deseja assinar a folha de ponto de ${getMonthName(m)} de ${y}? Esta ação não pode ser desfeita.`)) return;
+        try {
+          await api('POST', '/api/timesheet/sign', { month: m + 1, year: y });
+          showToast('Folha assinada');
+          refresh();
+        } catch (err) { showToast(err.message); }
+      });
+    }
+  }
+  document.getElementById('tsMonth').addEventListener('change', refresh);
+  document.getElementById('tsYear').addEventListener('change', refresh);
   refresh();
 }
 
@@ -327,6 +626,7 @@ function renderAdminView() {
   if (state.view === 'employees') renderAdminEmployees();
   else if (state.view === 'records') renderAdminRecords();
   else if (state.view === 'reports') renderAdminReports();
+  else if (state.view === 'admin_corrections') renderAdminCorrections();
 }
 
 async function renderAdminEmployees() {
@@ -595,6 +895,194 @@ async function renderAdminReports() {
     URL.revokeObjectURL(a.href);
     showToast('CSV exportado');
   });
+}
+
+// ─── Admin: Corrections & Certificates ───
+async function renderAdminCorrections() {
+  const content = document.getElementById('content');
+  content.innerHTML = `
+    <h2 class="section-title">Solicitações</h2>
+    <div class="tab-bar">
+      <button class="tab-btn active" data-tab="corrections">Correções de Batida</button>
+      <button class="tab-btn" data-tab="certificates">Atestados Médicos</button>
+      <button class="tab-btn" data-tab="signatures">Assinaturas de Folha</button>
+    </div>
+    <div id="tabContent"><div class="loading">Carregando...</div></div>`;
+
+  let currentTab = 'corrections';
+  content.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      content.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentTab = btn.dataset.tab;
+      loadTab();
+    });
+  });
+
+  async function loadTab() {
+    const container = document.getElementById('tabContent');
+    container.innerHTML = '<div class="loading">Carregando...</div>';
+    if (currentTab === 'corrections') await loadCorrectionsTab(container);
+    else if (currentTab === 'certificates') await loadCertificatesTab(container);
+    else await loadSignaturesTab(container);
+  }
+
+  async function loadCorrectionsTab(container) {
+    const { corrections } = await api('GET', '/api/corrections');
+    if (!corrections.length) { container.innerHTML = '<div class="empty-state"><p>Nenhuma solicitação de correção.</p></div>'; return; }
+    const pending = corrections.filter(c => c.status === 'pending');
+    const resolved = corrections.filter(c => c.status !== 'pending');
+    let html = '';
+    if (pending.length) {
+      html += '<h3 style="font-size:15px;font-weight:600;margin-bottom:12px;color:var(--warning)">Pendentes</h3>';
+      html += renderCorrectionCards(pending, true);
+    }
+    if (resolved.length) {
+      html += `<h3 style="font-size:15px;font-weight:600;margin:20px 0 12px;color:var(--text-secondary)">Resolvidas</h3>`;
+      html += renderCorrectionCards(resolved, false);
+    }
+    container.innerHTML = html;
+    container.querySelectorAll('[data-approve-corr]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const notes = container.querySelector(`#corrNotes${btn.dataset.approveCorr}`).value.trim();
+        await api('PUT', `/api/corrections/${btn.dataset.approveCorr}`, { status: 'approved', admin_notes: notes });
+        showToast('Correção aprovada');
+        loadTab();
+      });
+    });
+    container.querySelectorAll('[data-reject-corr]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const notes = container.querySelector(`#corrNotes${btn.dataset.rejectCorr}`).value.trim();
+        if (!notes) { showToast('Informe o motivo da rejeição'); return; }
+        await api('PUT', `/api/corrections/${btn.dataset.rejectCorr}`, { status: 'rejected', admin_notes: notes });
+        showToast('Correção rejeitada');
+        loadTab();
+      });
+    });
+  }
+
+  function renderCorrectionCards(list, showActions) {
+    return list.map(c => `
+      <div class="request-card">
+        <div class="request-card-header">
+          <div><strong>${esc(c.employee_name)}</strong> &middot; ${formatDateBR(c.date)}</div>
+          ${statusBadge(c.status)}
+        </div>
+        <div class="request-card-body">
+          <p><strong>${fieldLabels[c.field] || c.field}:</strong> <span class="mono">${c.old_value || '-'}</span> → <span class="mono">${c.new_value}</span></p>
+          <p style="color:var(--text-secondary);font-size:13px"><strong>Motivo:</strong> ${esc(c.reason)}</p>
+          ${c.admin_notes ? `<p style="font-size:13px"><strong>Obs. admin:</strong> ${esc(c.admin_notes)}</p>` : ''}
+          <p style="font-size:12px;color:var(--text-secondary)">Enviado em ${formatDateTimeBR(c.created_at)}</p>
+        </div>
+        ${showActions ? `<div class="request-card-actions">
+          <input type="text" id="corrNotes${c.id}" placeholder="Observação (opcional para aprovar)" style="flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-family:var(--font);font-size:13px;background:var(--bg);color:var(--text)">
+          <button class="btn btn-success btn-sm" data-approve-corr="${c.id}">Aprovar</button>
+          <button class="btn btn-danger btn-sm" data-reject-corr="${c.id}">Rejeitar</button>
+        </div>` : ''}
+      </div>
+    `).join('');
+  }
+
+  async function loadCertificatesTab(container) {
+    const { certificates } = await api('GET', '/api/certificates');
+    if (!certificates.length) { container.innerHTML = '<div class="empty-state"><p>Nenhum atestado médico enviado.</p></div>'; return; }
+    const pending = certificates.filter(c => c.status === 'pending');
+    const resolved = certificates.filter(c => c.status !== 'pending');
+    let html = '';
+    if (pending.length) {
+      html += '<h3 style="font-size:15px;font-weight:600;margin-bottom:12px;color:var(--warning)">Pendentes</h3>';
+      html += renderCertificateCards(pending, true);
+    }
+    if (resolved.length) {
+      html += `<h3 style="font-size:15px;font-weight:600;margin:20px 0 12px;color:var(--text-secondary)">Resolvidos</h3>`;
+      html += renderCertificateCards(resolved, false);
+    }
+    container.innerHTML = html;
+    container.querySelectorAll('[data-approve-cert]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const notes = container.querySelector(`#certNotes${btn.dataset.approveCert}`).value.trim();
+        await api('PUT', `/api/certificates/${btn.dataset.approveCert}`, { status: 'approved', admin_notes: notes });
+        showToast('Atestado aprovado');
+        loadTab();
+      });
+    });
+    container.querySelectorAll('[data-reject-cert]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const notes = container.querySelector(`#certNotes${btn.dataset.rejectCert}`).value.trim();
+        if (!notes) { showToast('Informe o motivo da rejeição'); return; }
+        await api('PUT', `/api/certificates/${btn.dataset.rejectCert}`, { status: 'rejected', admin_notes: notes });
+        showToast('Atestado rejeitado');
+        loadTab();
+      });
+    });
+  }
+
+  function renderCertificateCards(list, showActions) {
+    return list.map(c => `
+      <div class="request-card">
+        <div class="request-card-header">
+          <div><strong>${esc(c.employee_name)}</strong> &middot; ${c.days} dia${c.days > 1 ? 's' : ''}</div>
+          ${statusBadge(c.status)}
+        </div>
+        <div class="request-card-body">
+          <p><strong>Período:</strong> ${formatDateBR(c.date_from)} a ${formatDateBR(c.date_to)}</p>
+          ${c.doctor_name ? `<p><strong>Médico:</strong> ${esc(c.doctor_name)} ${c.crm ? `(${esc(c.crm)})` : ''}</p>` : ''}
+          ${c.description ? `<p style="font-size:13px">${esc(c.description)}</p>` : ''}
+          ${c.file_name ? `<p><a href="/uploads/${esc(c.file_path)}" target="_blank" class="link">📎 ${esc(c.file_name)}</a></p>` : ''}
+          ${c.admin_notes ? `<p style="font-size:13px"><strong>Obs. admin:</strong> ${esc(c.admin_notes)}</p>` : ''}
+          <p style="font-size:12px;color:var(--text-secondary)">Enviado em ${formatDateTimeBR(c.created_at)}</p>
+        </div>
+        ${showActions ? `<div class="request-card-actions">
+          <input type="text" id="certNotes${c.id}" placeholder="Observação (opcional para aprovar)" style="flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);font-family:var(--font);font-size:13px;background:var(--bg);color:var(--text)">
+          <button class="btn btn-success btn-sm" data-approve-cert="${c.id}">Aprovar</button>
+          <button class="btn btn-danger btn-sm" data-reject-cert="${c.id}">Rejeitar</button>
+        </div>` : ''}
+      </div>
+    `).join('');
+  }
+
+  async function loadSignaturesTab(container) {
+    const now = new Date();
+    container.innerHTML = `
+      <div class="filter-bar" style="margin-bottom:16px">
+        <select id="sigMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${(i + 1) === (now.getMonth() + 1) ? 'selected' : ''}>${getMonthName(i)}</option>`).join('')}</select>
+        <select id="sigYear">${[now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1].map(y => `<option value="${y}" ${y === now.getFullYear() ? 'selected' : ''}>${y}</option>`).join('')}</select>
+        <button class="btn btn-primary btn-sm" id="loadSigs">Consultar</button>
+      </div>
+      <div id="sigResults"></div>`;
+
+    document.getElementById('loadSigs').addEventListener('click', loadSigs);
+    async function loadSigs() {
+      const m = document.getElementById('sigMonth').value;
+      const y = document.getElementById('sigYear').value;
+      const [sigData, empData] = await Promise.all([
+        api('GET', `/api/timesheet/signatures?month=${m}&year=${y}`),
+        api('GET', '/api/employees')
+      ]);
+      const signed = new Set(sigData.signatures.map(s => s.employee_id));
+      const activeEmps = empData.employees.filter(e => e.active && e.role !== 'admin');
+      const sigResults = document.getElementById('sigResults');
+      if (!activeEmps.length) { sigResults.innerHTML = '<div class="empty-state"><p>Nenhum funcionário ativo.</p></div>'; return; }
+      let rows = activeEmps.map(e => {
+        const sig = sigData.signatures.find(s => s.employee_id === e.id);
+        return `<tr>
+          <td>${esc(e.name)}</td>
+          <td>${sig ? `<span class="badge badge-success">Assinada</span>` : `<span class="badge badge-warning">Pendente</span>`}</td>
+          <td>${sig ? formatDateTimeBR(sig.signed_at) : '-'}</td>
+        </tr>`;
+      }).join('');
+      const signedCount = activeEmps.filter(e => signed.has(e.id)).length;
+      sigResults.innerHTML = `
+        <p style="font-size:14px;margin-bottom:12px"><strong>${signedCount}</strong> de <strong>${activeEmps.length}</strong> funcionários assinaram a folha.</p>
+        <div class="table-container"><table>
+          <thead><tr><th>Funcionário</th><th>Status</th><th>Assinado em</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+    }
+    loadSigs();
+  }
+
+  loadTab();
 }
 
 // ─── Boot ───

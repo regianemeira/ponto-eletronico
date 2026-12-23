@@ -257,6 +257,76 @@ tr:hover td { background: var(--surface-alt); }
 .empty-state { text-align: center; padding: 48px 24px; color: var(--text-secondary); }
 .empty-state p { font-size: 14px; }
 
+/* Alerts */
+.alert {
+  padding: 14px 18px; border-radius: var(--radius); font-size: 14px;
+  margin-bottom: 16px; display: flex; align-items: center; gap: 8px;
+}
+.alert-warning { background: var(--warning-light); color: var(--warning); border: 1px solid var(--warning); }
+.alert-success { background: var(--success-light); color: var(--success); border: 1px solid var(--success); }
+
+/* Tabs */
+.tab-bar {
+  display: flex; gap: 4px; margin-bottom: 20px;
+  border-bottom: 1px solid var(--border); padding-bottom: 0;
+}
+.tab-btn {
+  padding: 10px 16px; border: none; background: none;
+  font-family: var(--font); font-size: 14px; font-weight: 500;
+  color: var(--text-secondary); cursor: pointer; transition: all 0.15s;
+  border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.tab-btn:hover { color: var(--text); }
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* Request Cards */
+.request-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); margin-bottom: 12px; box-shadow: var(--shadow);
+}
+.request-card-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px; border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.request-card-body { padding: 14px 18px; }
+.request-card-body p { margin-bottom: 6px; font-size: 14px; }
+.request-card-body p:last-child { margin-bottom: 0; }
+.request-card-actions {
+  display: flex; gap: 8px; padding: 12px 18px;
+  border-top: 1px solid var(--border); align-items: center; flex-wrap: wrap;
+}
+
+/* Nav badge */
+.nav-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  background: var(--danger); color: #fff;
+  border-radius: 10px; font-size: 11px; font-weight: 700;
+  margin-left: 4px;
+}
+
+/* Links */
+.link { color: var(--accent); text-decoration: none; font-weight: 500; }
+.link:hover { text-decoration: underline; }
+
+/* Form row */
+.form-row { display: flex; gap: 12px; flex-wrap: wrap; }
+.form-row .form-group { flex: 1; min-width: 120px; }
+
+/* Timesheet */
+.timesheet-header {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 24px; margin-bottom: 16px;
+}
+.timesheet-header h3 { font-size: 18px; font-weight: 600; margin-bottom: 4px; }
+.timesheet-header p { color: var(--text-secondary); font-size: 14px; }
+.sign-section {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 24px; text-align: center;
+}
+tfoot td { background: var(--surface-alt); border-top: 2px solid var(--border); }
+
 .record-info {
   display: flex; gap: 24px; justify-content: center; flex-wrap: wrap;
   font-size: 13px; color: var(--text-secondary); margin-bottom: 16px;

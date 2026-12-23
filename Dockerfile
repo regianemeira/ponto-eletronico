@@ -7,7 +7,7 @@ RUN npm ci --omit=dev
 
 COPY . .
 
-RUN mkdir -p /data
+RUN mkdir -p /data /data/uploads
 
 ENV NODE_ENV=production
 ENV PORT=3000

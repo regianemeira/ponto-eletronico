@@ -1,10 +1,31 @@
 const express = require('express');
 const session = require('express-session');
+const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const db = require('./database');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// File upload config
+db.ensureUploadsDir();
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, db.UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname);
+    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+  }
+});
+const upload = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = /\.(jpg|jpeg|png|gif|pdf|doc|docx)$/i;
+    if (allowed.test(path.extname(file.originalname))) cb(null, true);
+    else cb(new Error('Tipo de arquivo não permitido'));
+  }
+});
 
 app.set('trust proxy', 1);
 app.use(express.json());
@@ -20,6 +41,7 @@ app.use(session({
 }));
 
 app.use(express.static(path.join(__dirname, 'public')));
+app.use('/uploads', express.static(db.UPLOADS_DIR));
 
 // ─── Auth middleware ───
 
@@ -54,14 +76,17 @@ app.get('/api/me', requireAuth, (req, res) => {
   const user = db.getEmployee(req.session.user.id);
   if (!user) return res.status(401).json({ error: 'Usuário não encontrado' });
   req.session.user = user;
-  res.json({ user });
+  const pending_corrections = req.session.user.role === 'admin' ? db.getPendingCorrectionsCount() : 0;
+  const pending_certificates = req.session.user.role === 'admin' ? db.getPendingCertificatesCount() : 0;
+  res.json({ user, pending_corrections, pending_certificates });
 });
 
 // ─── Clock routes ───
 
 app.get('/api/clock/status', requireAuth, (req, res) => {
   const record = db.getTodayRecord(req.session.user.id);
-  res.json({ record });
+  const odd_punch = db.hasOddPunch(req.session.user.id);
+  res.json({ record, odd_punch });
 });
 
 app.post('/api/clock/:action', requireAuth, (req, res) => {
@@ -78,11 +103,106 @@ app.get('/api/my-records', requireAuth, (req, res) => {
   res.json({ records });
 });
 
+// ─── Correction Requests ───
+
+app.get('/api/corrections', requireAuth, (req, res) => {
+  const isAdmin = req.session.user.role === 'admin';
+  const corrections = db.getCorrectionRequests(isAdmin ? { status: req.query.status } : { employee_id: req.session.user.id });
+  res.json({ corrections });
+});
+
+app.post('/api/corrections', requireAuth, (req, res) => {
+  const { record_id, date, field, old_value, new_value, reason } = req.body;
+  if (!date || !field || !new_value || !reason) {
+    return res.status(400).json({ error: 'Preencha todos os campos obrigatórios' });
+  }
+  const valid_fields = ['entry', 'break_start', 'break_end', 'exit_time'];
+  if (!valid_fields.includes(field)) {
+    return res.status(400).json({ error: 'Campo inválido' });
+  }
+  const correction = db.createCorrectionRequest({
+    employee_id: req.session.user.id, record_id, date, field, old_value, new_value, reason
+  });
+  res.status(201).json({ correction });
+});
+
+app.put('/api/corrections/:id', requireAdmin, (req, res) => {
+  const { status, admin_notes } = req.body;
+  if (!['approved', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Status inválido' });
+  }
+  const correction = db.reviewCorrectionRequest(+req.params.id, {
+    status, admin_notes, reviewed_by: req.session.user.id
+  });
+  if (!correction) return res.status(404).json({ error: 'Solicitação não encontrada' });
+  res.json({ correction });
+});
+
+// ─── Medical Certificates ───
+
+app.get('/api/certificates', requireAuth, (req, res) => {
+  const isAdmin = req.session.user.role === 'admin';
+  const certificates = db.getMedicalCertificates(isAdmin ? { status: req.query.status } : { employee_id: req.session.user.id });
+  res.json({ certificates });
+});
+
+app.post('/api/certificates', requireAuth, upload.single('file'), (req, res) => {
+  const { date_from, date_to, days, doctor_name, crm, description } = req.body;
+  if (!date_from || !date_to || !days) {
+    return res.status(400).json({ error: 'Datas e dias são obrigatórios' });
+  }
+  const cert = db.createMedicalCertificate({
+    employee_id: req.session.user.id,
+    date_from, date_to, days: +days,
+    doctor_name, crm, description,
+    file_path: req.file ? req.file.filename : null,
+    file_name: req.file ? req.file.originalname : null
+  });
+  res.status(201).json({ certificate: cert });
+});
+
+app.put('/api/certificates/:id', requireAdmin, (req, res) => {
+  const { status, admin_notes } = req.body;
+  if (!['approved', 'rejected'].includes(status)) {
+    return res.status(400).json({ error: 'Status inválido' });
+  }
+  const cert = db.reviewMedicalCertificate(+req.params.id, {
+    status, admin_notes, reviewed_by: req.session.user.id
+  });
+  if (!cert) return res.status(404).json({ error: 'Atestado não encontrado' });
+  res.json({ certificate: cert });
+});
+
+// ─── Timesheet Signatures ───
+
+app.get('/api/timesheet/signature', requireAuth, (req, res) => {
+  const { month, year } = req.query;
+  const sig = db.getTimesheetSignature(req.session.user.id, +month, +year);
+  res.json({ signature: sig || null });
+});
+
+app.post('/api/timesheet/sign', requireAuth, (req, res) => {
+  const { month, year } = req.body;
+  if (month == null || year == null) return res.status(400).json({ error: 'Mês e ano são obrigatórios' });
+  const result = db.signTimesheet({
+    employee_id: req.session.user.id,
+    month: +month, year: +year,
+    ip_address: req.ip
+  });
+  if (result.error) return res.status(400).json(result);
+  res.json({ signed: true });
+});
+
+app.get('/api/timesheet/signatures', requireAdmin, (req, res) => {
+  const { month, year } = req.query;
+  const signatures = db.getTimesheetSignatures({ month: month != null ? +month : undefined, year: year != null ? +year : undefined });
+  res.json({ signatures });
+});
+
 // ─── Admin: employees ───
 
 app.get('/api/employees', requireAdmin, (req, res) => {
   const employees = db.getEmployees();
-  const today = new Date().toISOString().slice(0, 10);
   const enriched = employees.map(e => {
     const rec = db.getTodayRecord(e.id);
     let today_status = 'none';
@@ -121,10 +241,7 @@ app.delete('/api/employees/:id', requireAdmin, (req, res) => {
 
 app.get('/api/records', requireAdmin, (req, res) => {
   const { employee_id, date_from, date_to } = req.query;
-  const records = db.getRecords({
-    employee_id: employee_id ? +employee_id : undefined,
-    date_from, date_to
-  });
+  const records = db.getRecords({ employee_id: employee_id ? +employee_id : undefined, date_from, date_to });
   res.json({ records });
 });
 
@@ -155,7 +272,6 @@ app.get('/api/reports', requireAdmin, (req, res) => {
   records.sort((a, b) => a.date < b.date ? -1 : 1);
   const daily_expected = (employee.weekly_hours || 44) / 5 * 60;
   let total_minutes = 0, total_expected = 0, days_worked = 0, days_late = 0;
-
   const details = records.map(r => {
     const mins = calcMinutes(r.entry, r.break_start, r.break_end, r.exit_time);
     if (mins != null) {
@@ -166,17 +282,9 @@ app.get('/api/reports', requireAdmin, (req, res) => {
     }
     return { ...r, total_minutes: mins, balance: mins != null ? mins - daily_expected : null };
   });
-
   res.json({
     employee,
-    summary: {
-      days_worked,
-      total_minutes,
-      total_expected,
-      balance: total_minutes - total_expected,
-      overtime: Math.max(0, total_minutes - total_expected),
-      days_late
-    },
+    summary: { days_worked, total_minutes, total_expected, balance: total_minutes - total_expected, overtime: Math.max(0, total_minutes - total_expected), days_late },
     records: details
   });
 });
