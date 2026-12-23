@@ -21,8 +21,20 @@ Sistema de ponto eletrônico para controle de horas de funcionários.
 
 ## Instalação
 
+### Com Docker (recomendado)
+
 ```bash
-git clone <url-do-repositorio>
+git clone https://github.com/regianemeira/ponto-eletronico.git
+cd ponto-eletronico
+docker compose up -d
+```
+
+Os dados ficam persistidos em um volume Docker (`ponto-data`).
+
+### Sem Docker
+
+```bash
+git clone https://github.com/regianemeira/ponto-eletronico.git
 cd ponto-eletronico
 npm install
 npm start
@@ -61,3 +73,4 @@ O servidor roda em `http://localhost:3000`.
 |----------|--------|-----------|
 | `PORT` | `3000` | Porta do servidor |
 | `SESSION_SECRET` | (interno) | Secret para cookies de sessão |
+| `DB_PATH` | `./ponto.db` | Caminho do banco de dados SQLite |

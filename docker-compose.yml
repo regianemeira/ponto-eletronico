@@ -1,0 +1,14 @@
+services:
+  ponto:
+    build: .
+    ports:
+      - "3000:3000"
+    volumes:
+      - ponto-data:/data
+    environment:
+      - SESSION_SECRET=${SESSION_SECRET:-mude-este-secret-em-producao}
+      - DB_PATH=/data/ponto.db
+    restart: unless-stopped
+
+volumes:
+  ponto-data:
