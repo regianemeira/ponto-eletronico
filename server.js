@@ -261,41 +261,192 @@ app.delete('/api/records/:id', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// ─── Admin: reports ───
+// ─── Admin: reports (enhanced) ───
 
 app.get('/api/reports', requireAdmin, (req, res) => {
-  const { employee_id, date_from, date_to } = req.query;
+  const { employee_id, month, year } = req.query;
   if (!employee_id) return res.status(400).json({ error: 'Selecione um funcionário' });
-  const employee = db.getEmployee(+employee_id);
-  if (!employee) return res.status(404).json({ error: 'Funcionário não encontrado' });
-  const records = db.getRecords({ employee_id: +employee_id, date_from, date_to });
-  records.sort((a, b) => a.date < b.date ? -1 : 1);
-  const daily_expected = (employee.weekly_hours || 44) / 5 * 60;
-  let total_minutes = 0, total_expected = 0, days_worked = 0, days_late = 0;
-  const details = records.map(r => {
-    const mins = calcMinutes(r.entry, r.break_start, r.break_end, r.exit_time);
-    if (mins != null) {
-      total_minutes += mins;
-      total_expected += daily_expected;
-      days_worked++;
-      if (r.entry > '09:00') days_late++;
-    }
-    return { ...r, total_minutes: mins, balance: mins != null ? mins - daily_expected : null };
-  });
+  const m = month ? +month : new Date().getMonth() + 1;
+  const y = year ? +year : new Date().getFullYear();
+  const summary = db.calculateMonthSummary(+employee_id, m, y);
+  if (!summary) return res.status(404).json({ error: 'Funcionário não encontrado' });
+  const closing = db.getMonthlyClosing(+employee_id, m, y);
   res.json({
-    employee,
-    summary: { days_worked, total_minutes, total_expected, balance: total_minutes - total_expected, overtime: Math.max(0, total_minutes - total_expected), days_late },
-    records: details
+    employee: summary.employee,
+    summary: {
+      days_worked: summary.days_worked,
+      business_days: summary.business_days,
+      total_minutes: summary.total_worked,
+      total_expected: summary.total_expected,
+      balance: summary.balance,
+      overtime: summary.overtime,
+      hour_bank_balance: summary.hour_bank_balance,
+      prev_balance: summary.prev_balance,
+      late_days: summary.late_days,
+      late_minutes: summary.late_minutes,
+      absences: summary.absences,
+      justified_absences: summary.justified_absences,
+      on_call_hours: summary.on_call_hours,
+      on_call_entries: summary.on_call_entries
+    },
+    records: summary.daily_details,
+    closing: closing || null
   });
 });
 
-function calcMinutes(entry, breakStart, breakEnd, exit) {
-  if (!entry || !exit) return null;
-  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
-  let total = toMin(exit) - toMin(entry);
-  if (breakStart && breakEnd) total -= (toMin(breakEnd) - toMin(breakStart));
-  return total;
-}
+// ─── Admin: dashboard (real-time overview) ───
+
+app.get('/api/dashboard', requireAdmin, (req, res) => {
+  const employees = db.getActiveEmployees().filter(e => e.role !== 'admin');
+  const now = new Date();
+  const month = now.getMonth() + 1;
+  const year = now.getFullYear();
+  const today = now.toISOString().slice(0, 10);
+
+  let totalPresent = 0, totalOnBreak = 0, totalAbsent = 0, totalDone = 0;
+  const employeeSummaries = employees.map(emp => {
+    const rec = db.getTodayRecord(emp.id);
+    let status = 'absent';
+    if (rec && rec.exit_time) { status = 'done'; totalDone++; }
+    else if (rec && rec.break_start && !rec.break_end) { status = 'break'; totalOnBreak++; }
+    else if (rec && rec.entry) { status = 'working'; totalPresent++; }
+    else { totalAbsent++; }
+
+    const summary = db.calculateMonthSummary(emp.id, month, year);
+    return {
+      id: emp.id, name: emp.name, today_status: status,
+      entry: rec ? rec.entry : null,
+      month_worked: summary.total_worked,
+      month_overtime: summary.overtime,
+      month_balance: summary.balance,
+      hour_bank: summary.hour_bank_balance,
+      late_days: summary.late_days,
+      absences: summary.absences
+    };
+  });
+
+  res.json({
+    date: today, month, year,
+    totals: { present: totalPresent, on_break: totalOnBreak, done: totalDone, absent: totalAbsent, total: employees.length },
+    employees: employeeSummaries
+  });
+});
+
+// ─── On-Call (Sobreaviso) ───
+
+app.get('/api/on-call', requireAdmin, (req, res) => {
+  const { employee_id, date_from, date_to } = req.query;
+  const entries = db.getOnCallEntries({ employee_id: employee_id ? +employee_id : undefined, date_from, date_to });
+  res.json({ entries });
+});
+
+app.post('/api/on-call', requireAdmin, (req, res) => {
+  const { employee_id, date, start_time, end_time, called_in, called_start, called_end, notes } = req.body;
+  if (!employee_id || !date || !start_time || !end_time) {
+    return res.status(400).json({ error: 'Funcionário, data e horários são obrigatórios' });
+  }
+  const entry = db.createOnCallEntry({ employee_id, date, start_time, end_time, called_in, called_start, called_end, notes });
+  res.status(201).json({ entry });
+});
+
+app.put('/api/on-call/:id', requireAdmin, (req, res) => {
+  const entry = db.updateOnCallEntry(+req.params.id, req.body);
+  if (!entry) return res.status(404).json({ error: 'Registro não encontrado' });
+  res.json({ entry });
+});
+
+app.delete('/api/on-call/:id', requireAdmin, (req, res) => {
+  db.deleteOnCallEntry(+req.params.id);
+  res.json({ ok: true });
+});
+
+// ─── Monthly Closing ───
+
+app.get('/api/closings', requireAdmin, (req, res) => {
+  const { month, year, status } = req.query;
+  const closings = db.getMonthlyClosings({
+    month: month != null ? +month : undefined,
+    year: year != null ? +year : undefined,
+    status: status || undefined
+  });
+  res.json({ closings });
+});
+
+app.post('/api/closings', requireAdmin, (req, res) => {
+  const { employee_id, month, year, notes } = req.body;
+  if (!employee_id || !month || !year) {
+    return res.status(400).json({ error: 'Funcionário, mês e ano são obrigatórios' });
+  }
+  const summary = db.calculateMonthSummary(+employee_id, +month, +year);
+  if (!summary) return res.status(404).json({ error: 'Funcionário não encontrado' });
+
+  const closing = db.upsertMonthlyClosing({
+    employee_id: +employee_id, month: +month, year: +year,
+    total_worked: summary.total_worked,
+    total_expected: summary.total_expected,
+    overtime: summary.overtime,
+    hour_bank_balance: summary.hour_bank_balance,
+    absences: summary.absences,
+    late_days: summary.late_days,
+    late_minutes: summary.late_minutes,
+    on_call_hours: summary.on_call_hours,
+    justified_absences: summary.justified_absences,
+    status: 'closed',
+    closed_by: req.session.user.id,
+    notes: notes || null
+  });
+  res.json({ closing });
+});
+
+app.post('/api/closings/reopen', requireAdmin, (req, res) => {
+  const { employee_id, month, year } = req.body;
+  const closing = db.getMonthlyClosing(+employee_id, +month, +year);
+  if (!closing) return res.status(404).json({ error: 'Fechamento não encontrado' });
+  const summary = db.calculateMonthSummary(+employee_id, +month, +year);
+  db.upsertMonthlyClosing({
+    employee_id: +employee_id, month: +month, year: +year,
+    total_worked: summary.total_worked,
+    total_expected: summary.total_expected,
+    overtime: summary.overtime,
+    hour_bank_balance: summary.hour_bank_balance,
+    absences: summary.absences,
+    late_days: summary.late_days,
+    late_minutes: summary.late_minutes,
+    on_call_hours: summary.on_call_hours,
+    justified_absences: summary.justified_absences,
+    status: 'open',
+    closed_by: null,
+    notes: closing.notes
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/closings/close-all', requireAdmin, (req, res) => {
+  const { month, year, notes } = req.body;
+  if (!month || !year) return res.status(400).json({ error: 'Mês e ano são obrigatórios' });
+  const employees = db.getActiveEmployees().filter(e => e.role !== 'admin');
+  const results = [];
+  for (const emp of employees) {
+    const summary = db.calculateMonthSummary(emp.id, +month, +year);
+    const closing = db.upsertMonthlyClosing({
+      employee_id: emp.id, month: +month, year: +year,
+      total_worked: summary.total_worked,
+      total_expected: summary.total_expected,
+      overtime: summary.overtime,
+      hour_bank_balance: summary.hour_bank_balance,
+      absences: summary.absences,
+      late_days: summary.late_days,
+      late_minutes: summary.late_minutes,
+      on_call_hours: summary.on_call_hours,
+      justified_absences: summary.justified_absences,
+      status: 'closed',
+      closed_by: req.session.user.id,
+      notes: notes || null
+    });
+    results.push(closing);
+  }
+  res.json({ closings: results });
+});
 
 // ─── SPA fallback ───
 app.get('*', (req, res) => {

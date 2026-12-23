@@ -31,6 +31,7 @@ function init() {
       pin_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'employee',
       weekly_hours INTEGER NOT NULL DEFAULT 44,
+      expected_entry_time TEXT NOT NULL DEFAULT '08:00',
       active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (date('now'))
     );
@@ -101,17 +102,58 @@ function init() {
       FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS on_call_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      date TEXT NOT NULL,
+      start_time TEXT NOT NULL,
+      end_time TEXT NOT NULL,
+      called_in INTEGER NOT NULL DEFAULT 0,
+      called_start TEXT,
+      called_end TEXT,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS monthly_closings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      employee_id INTEGER NOT NULL,
+      month INTEGER NOT NULL,
+      year INTEGER NOT NULL,
+      total_worked INTEGER NOT NULL DEFAULT 0,
+      total_expected INTEGER NOT NULL DEFAULT 0,
+      overtime INTEGER NOT NULL DEFAULT 0,
+      hour_bank_balance INTEGER NOT NULL DEFAULT 0,
+      absences INTEGER NOT NULL DEFAULT 0,
+      late_days INTEGER NOT NULL DEFAULT 0,
+      late_minutes INTEGER NOT NULL DEFAULT 0,
+      on_call_hours REAL NOT NULL DEFAULT 0,
+      justified_absences INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'open',
+      closed_by INTEGER,
+      closed_at TEXT,
+      notes TEXT,
+      UNIQUE(employee_id, month, year),
+      FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE,
+      FOREIGN KEY (closed_by) REFERENCES employees(id) ON DELETE SET NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_records_employee_date ON records(employee_id, date);
     CREATE INDEX IF NOT EXISTS idx_records_date ON records(date);
     CREATE INDEX IF NOT EXISTS idx_corrections_employee ON correction_requests(employee_id);
     CREATE INDEX IF NOT EXISTS idx_corrections_status ON correction_requests(status);
     CREATE INDEX IF NOT EXISTS idx_certificates_employee ON medical_certificates(employee_id);
     CREATE INDEX IF NOT EXISTS idx_certificates_status ON medical_certificates(status);
+    CREATE INDEX IF NOT EXISTS idx_on_call_employee ON on_call_entries(employee_id, date);
+    CREATE INDEX IF NOT EXISTS idx_closings_employee ON monthly_closings(employee_id, month, year);
   `);
 
-  // Add signed columns to existing records table if missing
+  // Migrations for existing tables
   try { db.prepare("SELECT signed FROM records LIMIT 1").get(); }
   catch { db.exec("ALTER TABLE records ADD COLUMN signed INTEGER NOT NULL DEFAULT 0; ALTER TABLE records ADD COLUMN signed_at TEXT;"); }
+  try { db.prepare("SELECT expected_entry_time FROM employees LIMIT 1").get(); }
+  catch { db.exec("ALTER TABLE employees ADD COLUMN expected_entry_time TEXT NOT NULL DEFAULT '08:00';"); }
 
   const count = db.prepare('SELECT COUNT(*) as c FROM employees').get().c;
   if (count === 0) {
@@ -126,15 +168,15 @@ function init() {
 // ─── Employees ───
 
 function getEmployees() {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, active, created_at FROM employees ORDER BY name').all();
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees ORDER BY name').all();
 }
 
 function getEmployee(id) {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, active, created_at FROM employees WHERE id = ?').get(id);
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees WHERE id = ?').get(id);
 }
 
 function getActiveEmployees() {
-  return getDb().prepare('SELECT id, name, email, role, weekly_hours, active, created_at FROM employees WHERE active = 1 ORDER BY name').all();
+  return getDb().prepare('SELECT id, name, email, role, weekly_hours, expected_entry_time, active, created_at FROM employees WHERE active = 1 ORDER BY name').all();
 }
 
 function authenticate(email, pin) {
@@ -145,24 +187,24 @@ function authenticate(email, pin) {
   return safe;
 }
 
-function createEmployee({ name, email, pin, role, weekly_hours }) {
+function createEmployee({ name, email, pin, role, weekly_hours, expected_entry_time }) {
   const hash = bcrypt.hashSync(pin, 10);
   const result = getDb().prepare(`
-    INSERT INTO employees (name, email, pin_hash, role, weekly_hours) VALUES (?, ?, ?, ?, ?)
-  `).run(name, email, hash, role || 'employee', weekly_hours || 44);
+    INSERT INTO employees (name, email, pin_hash, role, weekly_hours, expected_entry_time) VALUES (?, ?, ?, ?, ?, ?)
+  `).run(name, email, hash, role || 'employee', weekly_hours || 44, expected_entry_time || '08:00');
   return getEmployee(result.lastInsertRowid);
 }
 
-function updateEmployee(id, { name, email, pin, role, weekly_hours, active }) {
+function updateEmployee(id, { name, email, pin, role, weekly_hours, expected_entry_time, active }) {
   const emp = getDb().prepare('SELECT * FROM employees WHERE id = ?').get(id);
   if (!emp) return null;
   if (pin) {
     const hash = bcrypt.hashSync(pin, 10);
-    getDb().prepare(`UPDATE employees SET name=?, email=?, pin_hash=?, role=?, weekly_hours=?, active=? WHERE id=?`)
-      .run(name || emp.name, email || emp.email, hash, role ?? emp.role, weekly_hours ?? emp.weekly_hours, active ?? emp.active, id);
+    getDb().prepare(`UPDATE employees SET name=?, email=?, pin_hash=?, role=?, weekly_hours=?, expected_entry_time=?, active=? WHERE id=?`)
+      .run(name || emp.name, email || emp.email, hash, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, active ?? emp.active, id);
   } else {
-    getDb().prepare(`UPDATE employees SET name=?, email=?, role=?, weekly_hours=?, active=? WHERE id=?`)
-      .run(name || emp.name, email || emp.email, role ?? emp.role, weekly_hours ?? emp.weekly_hours, active ?? emp.active, id);
+    getDb().prepare(`UPDATE employees SET name=?, email=?, role=?, weekly_hours=?, expected_entry_time=?, active=? WHERE id=?`)
+      .run(name || emp.name, email || emp.email, role ?? emp.role, weekly_hours ?? emp.weekly_hours, expected_entry_time ?? emp.expected_entry_time, active ?? emp.active, id);
   }
   return getEmployee(id);
 }
@@ -385,6 +427,217 @@ function getTimesheetSignatures({ month, year } = {}) {
   return getDb().prepare(sql).all(...params);
 }
 
+// ─── On-Call (Sobreaviso) ───
+
+function createOnCallEntry({ employee_id, date, start_time, end_time, called_in, called_start, called_end, notes }) {
+  const result = getDb().prepare(`
+    INSERT INTO on_call_entries (employee_id, date, start_time, end_time, called_in, called_start, called_end, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(employee_id, date, start_time, end_time, called_in ? 1 : 0, called_start || null, called_end || null, notes || null);
+  return getOnCallEntry(result.lastInsertRowid);
+}
+
+function getOnCallEntry(id) {
+  return getDb().prepare(`
+    SELECT oc.*, e.name as employee_name
+    FROM on_call_entries oc
+    JOIN employees e ON oc.employee_id = e.id
+    WHERE oc.id = ?
+  `).get(id);
+}
+
+function getOnCallEntries({ employee_id, date_from, date_to } = {}) {
+  let sql = `SELECT oc.*, e.name as employee_name
+    FROM on_call_entries oc
+    JOIN employees e ON oc.employee_id = e.id WHERE 1=1`;
+  const params = [];
+  if (employee_id) { sql += ' AND oc.employee_id = ?'; params.push(employee_id); }
+  if (date_from) { sql += ' AND oc.date >= ?'; params.push(date_from); }
+  if (date_to) { sql += ' AND oc.date <= ?'; params.push(date_to); }
+  sql += ' ORDER BY oc.date DESC, oc.start_time';
+  return getDb().prepare(sql).all(...params);
+}
+
+function updateOnCallEntry(id, data) {
+  const entry = getDb().prepare('SELECT * FROM on_call_entries WHERE id = ?').get(id);
+  if (!entry) return null;
+  getDb().prepare(`UPDATE on_call_entries SET employee_id=?, date=?, start_time=?, end_time=?, called_in=?, called_start=?, called_end=?, notes=? WHERE id=?`)
+    .run(data.employee_id ?? entry.employee_id, data.date ?? entry.date, data.start_time ?? entry.start_time, data.end_time ?? entry.end_time, data.called_in != null ? (data.called_in ? 1 : 0) : entry.called_in, data.called_start !== undefined ? data.called_start : entry.called_start, data.called_end !== undefined ? data.called_end : entry.called_end, data.notes !== undefined ? data.notes : entry.notes, id);
+  return getOnCallEntry(id);
+}
+
+function deleteOnCallEntry(id) {
+  getDb().prepare('DELETE FROM on_call_entries WHERE id = ?').run(id);
+}
+
+// ─── Monthly Closings ───
+
+function getMonthlyClosing(employee_id, month, year) {
+  return getDb().prepare(`
+    SELECT mc.*, e.name as employee_name, cb.name as closed_by_name
+    FROM monthly_closings mc
+    JOIN employees e ON mc.employee_id = e.id
+    LEFT JOIN employees cb ON mc.closed_by = cb.id
+    WHERE mc.employee_id = ? AND mc.month = ? AND mc.year = ?
+  `).get(employee_id, month, year);
+}
+
+function getMonthlyClosings({ month, year, status } = {}) {
+  let sql = `SELECT mc.*, e.name as employee_name, cb.name as closed_by_name
+    FROM monthly_closings mc
+    JOIN employees e ON mc.employee_id = e.id
+    LEFT JOIN employees cb ON mc.closed_by = cb.id WHERE 1=1`;
+  const params = [];
+  if (month != null) { sql += ' AND mc.month = ?'; params.push(month); }
+  if (year != null) { sql += ' AND mc.year = ?'; params.push(year); }
+  if (status) { sql += ' AND mc.status = ?'; params.push(status); }
+  sql += ' ORDER BY e.name';
+  return getDb().prepare(sql).all(...params);
+}
+
+function upsertMonthlyClosing({ employee_id, month, year, total_worked, total_expected, overtime, hour_bank_balance, absences, late_days, late_minutes, on_call_hours, justified_absences, status, closed_by, notes }) {
+  const existing = getDb().prepare('SELECT id FROM monthly_closings WHERE employee_id=? AND month=? AND year=?').get(employee_id, month, year);
+  if (existing) {
+    getDb().prepare(`UPDATE monthly_closings SET total_worked=?, total_expected=?, overtime=?, hour_bank_balance=?, absences=?, late_days=?, late_minutes=?, on_call_hours=?, justified_absences=?, status=?, closed_by=?, closed_at=?, notes=? WHERE id=?`)
+      .run(total_worked, total_expected, overtime, hour_bank_balance, absences, late_days, late_minutes, on_call_hours || 0, justified_absences || 0, status, closed_by || null, status === 'closed' ? new Date().toISOString() : null, notes || null, existing.id);
+  } else {
+    getDb().prepare(`INSERT INTO monthly_closings (employee_id, month, year, total_worked, total_expected, overtime, hour_bank_balance, absences, late_days, late_minutes, on_call_hours, justified_absences, status, closed_by, closed_at, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(employee_id, month, year, total_worked, total_expected, overtime, hour_bank_balance, absences, late_days, late_minutes, on_call_hours || 0, justified_absences || 0, status, closed_by || null, status === 'closed' ? new Date().toISOString() : null, notes || null);
+  }
+  return getMonthlyClosing(employee_id, month, year);
+}
+
+function getPreviousHourBankBalance(employee_id, month, year) {
+  let m = month - 1, y = year;
+  if (m < 1) { m = 12; y--; }
+  const prev = getDb().prepare('SELECT hour_bank_balance FROM monthly_closings WHERE employee_id=? AND month=? AND year=? AND status=?').get(employee_id, m, y, 'closed');
+  return prev ? prev.hour_bank_balance : 0;
+}
+
+// ─── Calculation helpers ───
+
+function calcMinutesFromTimes(entry, break_start, break_end, exit_time) {
+  if (!entry || !exit_time) return null;
+  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+  let total = toMin(exit_time) - toMin(entry);
+  if (break_start && break_end) total -= (toMin(break_end) - toMin(break_start));
+  return Math.max(0, total);
+}
+
+function calculateMonthSummary(employee_id, month, year) {
+  const emp = getEmployee(employee_id);
+  if (!emp) return null;
+  const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
+  const lastDay = new Date(year, month, 0).getDate();
+  const endDate = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  const dailyExpected = (emp.weekly_hours / 6) * 60;
+  const entryTime = emp.expected_entry_time || '08:00';
+  const toMin = t => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+  const expectedEntryMin = toMin(entryTime);
+
+  const records = getDb().prepare('SELECT * FROM records WHERE employee_id = ? AND date >= ? AND date <= ? ORDER BY date').all(employee_id, startDate, endDate);
+
+  const approvedCerts = getDb().prepare(`SELECT * FROM medical_certificates WHERE employee_id = ? AND status = 'approved' AND ((date_from >= ? AND date_from <= ?) OR (date_to >= ? AND date_to <= ?) OR (date_from <= ? AND date_to >= ?))`)
+    .all(employee_id, startDate, endDate, startDate, endDate, startDate, endDate);
+
+  const justifiedDates = new Set();
+  for (const cert of approvedCerts) {
+    let d = new Date(cert.date_from + 'T00:00:00');
+    const end = new Date(cert.date_to + 'T00:00:00');
+    while (d <= end) {
+      const ds = d.toISOString().slice(0, 10);
+      if (ds >= startDate && ds <= endDate) justifiedDates.add(ds);
+      d.setDate(d.getDate() + 1);
+    }
+  }
+
+  const onCallEntries = getDb().prepare('SELECT * FROM on_call_entries WHERE employee_id = ? AND date >= ? AND date <= ?').all(employee_id, startDate, endDate);
+  let onCallMinutes = 0;
+  for (const oc of onCallEntries) {
+    onCallMinutes += toMin(oc.end_time) - toMin(oc.start_time);
+  }
+
+  let totalWorked = 0, overtime = 0, lateDays = 0, lateMinutes = 0, daysWorked = 0;
+  const businessDates = new Set();
+  const recordDates = new Set();
+  const dailyDetails = [];
+
+  for (let day = 1; day <= lastDay; day++) {
+    const d = new Date(year, month - 1, day);
+    const dow = d.getDay();
+    if (dow >= 1 && dow <= 6) {
+      businessDates.add(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`);
+    }
+  }
+
+  for (const rec of records) {
+    recordDates.add(rec.date);
+    const mins = calcMinutesFromTimes(rec.entry, rec.break_start, rec.break_end, rec.exit_time);
+    const isBusinessDay = businessDates.has(rec.date);
+    const dayExpected = isBusinessDay ? dailyExpected : 0;
+    let dayBalance = 0, dayOvertime = 0, isLate = false, lateAmount = 0;
+
+    if (mins != null) {
+      totalWorked += mins;
+      daysWorked++;
+      dayBalance = mins - dayExpected;
+      if (dayBalance > 0) dayOvertime = dayBalance;
+      overtime += dayOvertime;
+    }
+
+    if (rec.entry && isBusinessDay) {
+      const entryMin = toMin(rec.entry);
+      if (entryMin > expectedEntryMin + 10) {
+        isLate = true;
+        lateAmount = entryMin - expectedEntryMin;
+        lateDays++;
+        lateMinutes += lateAmount;
+      }
+    }
+
+    dailyDetails.push({
+      date: rec.date,
+      entry: rec.entry, break_start: rec.break_start, break_end: rec.break_end, exit_time: rec.exit_time,
+      total_minutes: mins, expected: dayExpected, balance: mins != null ? dayBalance : null,
+      overtime: dayOvertime, is_late: isLate, late_minutes: lateAmount
+    });
+  }
+
+  const totalExpected = businessDates.size * dailyExpected;
+  let absences = 0;
+  for (const bd of businessDates) {
+    if (!recordDates.has(bd) && !justifiedDates.has(bd)) {
+      const d = new Date(bd + 'T00:00:00');
+      if (d <= new Date()) absences++;
+    }
+  }
+  const justifiedAbsences = [...justifiedDates].filter(d => !recordDates.has(d) && businessDates.has(d)).length;
+
+  const prevBalance = getPreviousHourBankBalance(employee_id, month, year);
+  const monthBalance = totalWorked - totalExpected + (justifiedAbsences * dailyExpected);
+  const hourBankBalance = prevBalance + monthBalance;
+
+  return {
+    employee: emp,
+    month, year,
+    total_worked: totalWorked,
+    total_expected: totalExpected,
+    overtime,
+    balance: monthBalance,
+    hour_bank_balance: hourBankBalance,
+    prev_balance: prevBalance,
+    days_worked: daysWorked,
+    business_days: businessDates.size,
+    absences,
+    justified_absences: justifiedAbsences,
+    late_days: lateDays,
+    late_minutes: lateMinutes,
+    on_call_hours: Math.round(onCallMinutes / 60 * 100) / 100,
+    on_call_entries: onCallEntries.length,
+    daily_details: dailyDetails
+  };
+}
+
 module.exports = {
   getDb, ensureUploadsDir, UPLOADS_DIR,
   getEmployees, getEmployee, getActiveEmployees, authenticate,
@@ -395,5 +648,8 @@ module.exports = {
   reviewCorrectionRequest, getPendingCorrectionsCount,
   createMedicalCertificate, getMedicalCertificate, getMedicalCertificates,
   reviewMedicalCertificate, getPendingCertificatesCount,
-  signTimesheet, getTimesheetSignature, getTimesheetSignatures
+  signTimesheet, getTimesheetSignature, getTimesheetSignatures,
+  createOnCallEntry, getOnCallEntry, getOnCallEntries, updateOnCallEntry, deleteOnCallEntry,
+  getMonthlyClosing, getMonthlyClosings, upsertMonthlyClosing, getPreviousHourBankBalance,
+  calcMinutesFromTimes, calculateMonthSummary
 };

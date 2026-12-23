@@ -65,7 +65,7 @@ async function init() {
     state.user = data.user;
     state.pendingCorrections = data.pending_corrections || 0;
     state.pendingCertificates = data.pending_certificates || 0;
-    state.view = state.user.role === 'admin' ? 'employees' : 'clock';
+    state.view = state.user.role === 'admin' ? 'dashboard' : 'clock';
     render();
   } catch {
     state.user = null;
@@ -127,7 +127,7 @@ function setupLogin() {
         pin: document.getElementById('loginPin').value.trim()
       });
       state.user = data.user;
-      state.view = state.user.role === 'admin' ? 'employees' : 'clock';
+      state.view = state.user.role === 'admin' ? 'dashboard' : 'clock';
       render();
     } catch (err) {
       const el = document.getElementById('loginError');
@@ -144,7 +144,8 @@ function getNavViews() {
   if (isAdmin) {
     const pendingLabel = totalPending > 0 ? ` <span class="nav-badge">${totalPending}</span>` : '';
     return [
-      ['employees', 'Funcionários'], ['records', 'Registros'], ['reports', 'Relatórios'],
+      ['dashboard', 'Dashboard'], ['employees', 'Funcionários'], ['records', 'Registros'],
+      ['reports', 'Relatórios'], ['on_call', 'Sobreaviso'], ['closing', 'Fechamento'],
       ['admin_corrections', 'Solicitações' + pendingLabel]
     ];
   }
@@ -623,9 +624,12 @@ async function renderMyTimesheet() {
 
 // ─── Admin Views ───
 function renderAdminView() {
-  if (state.view === 'employees') renderAdminEmployees();
+  if (state.view === 'dashboard') renderAdminDashboard();
+  else if (state.view === 'employees') renderAdminEmployees();
   else if (state.view === 'records') renderAdminRecords();
   else if (state.view === 'reports') renderAdminReports();
+  else if (state.view === 'on_call') renderAdminOnCall();
+  else if (state.view === 'closing') renderAdminClosing();
   else if (state.view === 'admin_corrections') renderAdminCorrections();
 }
 
@@ -684,7 +688,10 @@ async function showEmployeeModal(id) {
             <div class="form-group"><label>Usuário (login)</label><input type="text" id="empEmail" value="${emp ? esc(emp.email) : ''}" required></div>
             <div class="form-group"><label>PIN</label><input type="text" id="empPin" inputmode="numeric" maxlength="6" placeholder="${emp ? 'Deixe vazio para manter' : ''}" ${emp ? '' : 'required'}></div>
             <div class="form-group"><label>Cargo</label><select id="empRole"><option value="employee" ${!emp || emp.role === 'employee' ? 'selected' : ''}>Funcionário</option><option value="admin" ${emp && emp.role === 'admin' ? 'selected' : ''}>Administrador</option></select></div>
-            <div class="form-group"><label>CH Semanal</label><input type="number" id="empHours" value="${emp ? emp.weekly_hours : 44}" min="1" max="60" required></div>
+            <div class="form-row">
+              <div class="form-group"><label>CH Semanal</label><input type="number" id="empHours" value="${emp ? emp.weekly_hours : 44}" min="1" max="60" required></div>
+              <div class="form-group"><label>Hora entrada esperada</label><input type="time" id="empEntryTime" value="${emp ? emp.expected_entry_time || '08:00' : '08:00'}" required></div>
+            </div>
             <div class="form-group"><label>Situação</label><select id="empActive"><option value="1" ${!emp || emp.active ? 'selected' : ''}>Ativo</option><option value="0" ${emp && !emp.active ? 'selected' : ''}>Inativo</option></select></div>
           </div>
           <div class="modal-footer">
@@ -705,6 +712,7 @@ async function showEmployeeModal(id) {
       email: document.getElementById('empEmail').value.trim(),
       role: document.getElementById('empRole').value,
       weekly_hours: +document.getElementById('empHours').value,
+      expected_entry_time: document.getElementById('empEntryTime').value,
       active: +document.getElementById('empActive').value
     };
     const pin = document.getElementById('empPin').value.trim();
@@ -827,6 +835,45 @@ async function showRecordModal(id, employees, onSave) {
   });
 }
 
+// ─── Admin: Dashboard ───
+async function renderAdminDashboard() {
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Carregando dashboard...</div>';
+  try {
+    const data = await api('GET', '/api/dashboard');
+    const t = data.totals;
+    const statusMap = { working: ['Trabalhando', 'badge-success'], break: ['Intervalo', 'badge-warning'], done: ['Encerrado', 'badge-info'], absent: ['Ausente', 'badge-danger'] };
+
+    let empRows = data.employees.map(e => {
+      const [sLabel, sCls] = statusMap[e.today_status] || ['?', 'badge-info'];
+      return `<tr>
+        <td><strong>${esc(e.name)}</strong></td>
+        <td><span class="badge ${sCls}">${sLabel}</span></td>
+        <td class="mono">${e.entry || '-'}</td>
+        <td class="mono">${minutesToStr(e.month_worked)}</td>
+        <td class="mono" style="color:${e.month_overtime > 0 ? 'var(--success)' : 'inherit'}">${minutesToStr(e.month_overtime)}</td>
+        <td class="mono" style="color:${e.hour_bank >= 0 ? 'var(--success)' : 'var(--danger)'}">${e.hour_bank >= 0 ? '+' : ''}${minutesToStr(e.hour_bank)}</td>
+        <td style="color:${e.late_days > 0 ? 'var(--danger)' : 'inherit'}">${e.late_days}</td>
+        <td style="color:${e.absences > 0 ? 'var(--danger)' : 'inherit'}">${e.absences}</td>
+      </tr>`;
+    }).join('');
+
+    content.innerHTML = `
+      <h2 class="section-title">Dashboard — ${formatDateBR(data.date)}</h2>
+      <div class="cards-grid" style="margin-bottom:24px">
+        <div class="stat-card"><div class="stat-card-label">Trabalhando</div><div class="stat-card-value" style="color:var(--success)">${t.present}</div></div>
+        <div class="stat-card"><div class="stat-card-label">Em intervalo</div><div class="stat-card-value" style="color:var(--warning)">${t.on_break}</div></div>
+        <div class="stat-card"><div class="stat-card-label">Encerrados</div><div class="stat-card-value" style="color:var(--accent)">${t.done}</div></div>
+        <div class="stat-card"><div class="stat-card-label">Ausentes</div><div class="stat-card-value" style="color:var(--danger)">${t.absent}</div></div>
+      </div>
+      <h3 style="font-size:15px;font-weight:600;margin-bottom:12px">Resumo do Mês (${getMonthName(data.month - 1)} ${data.year})</h3>
+      ${data.employees.length ? `<div class="table-container"><table>
+        <thead><tr><th>Funcionário</th><th>Hoje</th><th>Entrada</th><th>Trabalhado</th><th>H. Extras</th><th>Banco</th><th>Atrasos</th><th>Faltas</th></tr></thead>
+        <tbody>${empRows}</tbody>
+      </table></div>` : '<div class="empty-state"><p>Nenhum funcionário ativo.</p></div>'}`;
+  } catch (err) { content.innerHTML = `<div class="alert alert-danger">${esc(err.message)}</div>`; }
+}
+
 async function renderAdminReports() {
   const content = document.getElementById('content');
   const now = new Date();
@@ -849,32 +896,38 @@ async function renderAdminReports() {
     const m = +document.getElementById('rptMonth').value;
     const y = +document.getElementById('rptYear').value;
     if (!empId) { showToast('Selecione um funcionário'); return; }
-    const start = `${y}-${String(m + 1).padStart(2, '0')}-01`;
-    const end = formatDate(new Date(y, m + 1, 0));
-    const data = await api('GET', `/api/reports?employee_id=${empId}&date_from=${start}&date_to=${end}`);
+    const data = await api('GET', `/api/reports?employee_id=${empId}&month=${m + 1}&year=${y}`);
     lastData = data;
-    const { employee: emp, summary: s, records } = data;
-    let rows = records.map(r => `<tr>
+    const { employee: emp, summary: s, records, closing } = data;
+    let rows = records.map(r => `<tr ${r.is_late ? 'style="background:rgba(239,68,68,0.06)"' : ''}>
       <td>${formatDateBR(r.date)}</td><td>${getDayOfWeek(r.date)}</td>
       <td class="mono">${r.entry || '-'}</td><td class="mono">${r.break_start || '-'}</td>
       <td class="mono">${r.break_end || '-'}</td><td class="mono">${r.exit_time || '-'}</td>
       <td class="mono">${minutesToStr(r.total_minutes)}</td>
       <td>${r.balance != null ? `<span class="badge ${r.balance >= 0 ? 'badge-success' : 'badge-danger'}">${r.balance >= 0 ? '+' : ''}${minutesToStr(r.balance)}</span>` : '-'}</td>
+      <td>${r.is_late ? `<span class="badge badge-danger">${minutesToStr(r.late_minutes)}</span>` : '-'}</td>
     </tr>`).join('');
+    const closingBadge = closing ? (closing.status === 'closed' ? '<span class="badge badge-success">Fechado</span>' : '<span class="badge badge-warning">Aberto</span>') : '<span class="badge badge-info">Sem fechamento</span>';
     document.getElementById('rptContent').innerHTML = `
       <div style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:24px;margin-bottom:16px">
-        <h3 style="margin-bottom:4px">Relatório de ${getMonthName(m)} ${y}</h3>
-        <p style="color:var(--text-secondary);font-size:14px;margin-bottom:20px">${esc(emp.name)} &middot; ${emp.weekly_hours}h semanais</p>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:4px">
+          <h3 style="margin:0">Relatório de ${getMonthName(m)} ${y}</h3>
+          ${closingBadge}
+        </div>
+        <p style="color:var(--text-secondary);font-size:14px;margin-bottom:20px">${esc(emp.name)} &middot; ${emp.weekly_hours}h semanais &middot; Entrada esperada: ${emp.expected_entry_time || '08:00'}</p>
         <div class="cards-grid">
-          <div class="stat-card"><div class="stat-card-label">Dias trabalhados</div><div class="stat-card-value">${s.days_worked}</div></div>
+          <div class="stat-card"><div class="stat-card-label">Dias trabalhados</div><div class="stat-card-value">${s.days_worked}<span class="stat-card-sub">/ ${s.business_days} úteis</span></div></div>
           <div class="stat-card"><div class="stat-card-label">Total trabalhado</div><div class="stat-card-value">${minutesToStr(s.total_minutes)}</div></div>
           <div class="stat-card"><div class="stat-card-label">Horas extras</div><div class="stat-card-value" style="color:var(--success)">${minutesToStr(s.overtime)}</div></div>
-          <div class="stat-card"><div class="stat-card-label">Banco de horas</div><div class="stat-card-value" style="color:${s.balance >= 0 ? 'var(--success)' : 'var(--danger)'}">${s.balance >= 0 ? '+' : ''}${minutesToStr(s.balance)}</div></div>
-          <div class="stat-card"><div class="stat-card-label">Atrasos</div><div class="stat-card-value" style="color:${s.days_late > 0 ? 'var(--danger)' : 'var(--success)'}">${s.days_late}</div><div class="stat-card-sub">entradas após 09:00</div></div>
+          <div class="stat-card"><div class="stat-card-label">Banco de horas</div><div class="stat-card-value" style="color:${s.hour_bank_balance >= 0 ? 'var(--success)' : 'var(--danger)'}">${s.hour_bank_balance >= 0 ? '+' : ''}${minutesToStr(s.hour_bank_balance)}</div><div class="stat-card-sub">anterior: ${s.prev_balance >= 0 ? '+' : ''}${minutesToStr(s.prev_balance)}</div></div>
+          <div class="stat-card"><div class="stat-card-label">Atrasos</div><div class="stat-card-value" style="color:${s.late_days > 0 ? 'var(--danger)' : 'var(--success)'}">${s.late_days}</div><div class="stat-card-sub">${minutesToStr(s.late_minutes)} total</div></div>
+          <div class="stat-card"><div class="stat-card-label">Faltas</div><div class="stat-card-value" style="color:${s.absences > 0 ? 'var(--danger)' : 'var(--success)'}">${s.absences}</div><div class="stat-card-sub">${s.justified_absences} justificada${s.justified_absences !== 1 ? 's' : ''}</div></div>
+          <div class="stat-card"><div class="stat-card-label">Sobreaviso</div><div class="stat-card-value">${s.on_call_hours}h</div><div class="stat-card-sub">${s.on_call_entries} registro${s.on_call_entries !== 1 ? 's' : ''}</div></div>
+          <div class="stat-card"><div class="stat-card-label">Saldo do mês</div><div class="stat-card-value" style="color:${s.balance >= 0 ? 'var(--success)' : 'var(--danger)'}">${s.balance >= 0 ? '+' : ''}${minutesToStr(s.balance)}</div></div>
         </div>
       </div>
       ${records.length ? `<div class="table-container"><table>
-        <thead><tr><th>Data</th><th>Dia</th><th>Entrada</th><th>Int. Início</th><th>Int. Fim</th><th>Saída</th><th>Total</th><th>Saldo</th></tr></thead>
+        <thead><tr><th>Data</th><th>Dia</th><th>Entrada</th><th>Int. Início</th><th>Int. Fim</th><th>Saída</th><th>Total</th><th>Saldo</th><th>Atraso</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>` : '<div class="empty-state"><p>Nenhum registro neste período.</p></div>'}`;
     document.getElementById('exportCsv').style.display = '';
@@ -882,19 +935,238 @@ async function renderAdminReports() {
 
   document.getElementById('exportCsv').addEventListener('click', () => {
     if (!lastData) return;
-    const { employee: emp, records } = lastData;
-    let csv = '\uFEFFData,Dia,Entrada,Int. Inicio,Int. Fim,Saida,Total (min),Saldo (min)\n';
+    const { employee: emp, summary: s, records } = lastData;
+    let csv = '\uFEFFData,Dia,Entrada,Int. Inicio,Int. Fim,Saida,Total (min),Saldo (min),Atraso (min)\n';
     records.forEach(r => {
-      csv += `${r.date},${getDayOfWeek(r.date)},${r.entry || ''},${r.break_start || ''},${r.break_end || ''},${r.exit_time || ''},${r.total_minutes != null ? r.total_minutes : ''},${r.balance != null ? r.balance : ''}\n`;
+      csv += `${r.date},${getDayOfWeek(r.date)},${r.entry || ''},${r.break_start || ''},${r.break_end || ''},${r.exit_time || ''},${r.total_minutes != null ? r.total_minutes : ''},${r.balance != null ? r.balance : ''},${r.is_late ? r.late_minutes : ''}\n`;
     });
+    csv += `\nResumo\nDias trabalhados,${s.days_worked}\nHoras extras (min),${s.overtime}\nBanco de horas (min),${s.hour_bank_balance}\nAtrasos,${s.late_days}\nFaltas,${s.absences}\nFaltas justificadas,${s.justified_absences}\nSobreaviso (h),${s.on_call_hours}\n`;
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ponto_${emp.name.replace(/\s+/g, '_')}.csv`;
+    a.download = `ponto_${emp.name.replace(/\s+/g, '_')}_${lastData.summary.month || ''}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
     showToast('CSV exportado');
   });
+}
+
+// ─── Admin: On-Call (Sobreaviso) ───
+async function renderAdminOnCall() {
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="loading">Carregando...</div>';
+  const now = new Date();
+  const { employees } = await api('GET', '/api/employees');
+  const active = employees.filter(e => e.active && e.role !== 'admin');
+
+  content.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;flex-wrap:wrap;gap:12px">
+      <h2 class="section-title" style="margin:0">Sobreaviso</h2>
+      <button class="btn btn-primary btn-sm" id="addOnCallBtn">+ Novo Sobreaviso</button>
+    </div>
+    <div class="filter-bar">
+      <select id="ocEmp"><option value="">Todos os funcionários</option>${active.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select>
+      <input type="date" id="ocFrom" value="${formatDate(new Date(now.getFullYear(), now.getMonth(), 1))}">
+      <input type="date" id="ocTo" value="${formatDate(now)}">
+    </div>
+    <div id="ocTable"><div class="loading">Carregando...</div></div>`;
+
+  async function refresh() {
+    const empId = document.getElementById('ocEmp').value;
+    const from = document.getElementById('ocFrom').value;
+    const to = document.getElementById('ocTo').value;
+    let url = `/api/on-call?date_from=${from}&date_to=${to}`;
+    if (empId) url += `&employee_id=${empId}`;
+    const { entries } = await api('GET', url);
+    const container = document.getElementById('ocTable');
+    if (!entries.length) { container.innerHTML = '<div class="empty-state"><p>Nenhum registro de sobreaviso.</p></div>'; return; }
+    let rows = entries.map(e => `<tr>
+      <td>${esc(e.employee_name)}</td>
+      <td>${formatDateBR(e.date)}</td>
+      <td class="mono">${e.start_time} - ${e.end_time}</td>
+      <td>${e.called_in ? '<span class="badge badge-warning">Sim</span>' : '<span class="badge badge-success">Não</span>'}</td>
+      <td class="mono">${e.called_in && e.called_start ? `${e.called_start} - ${e.called_end || '?'}` : '-'}</td>
+      <td>${e.notes ? esc(e.notes) : '-'}</td>
+      <td>
+        <button class="btn btn-ghost btn-sm" data-editoc="${e.id}">Editar</button>
+        <button class="btn btn-ghost btn-sm" style="color:var(--danger)" data-deloc="${e.id}">Excluir</button>
+      </td>
+    </tr>`).join('');
+    container.innerHTML = `<div class="table-container"><table>
+      <thead><tr><th>Funcionário</th><th>Data</th><th>Período</th><th>Acionado</th><th>Horário Acion.</th><th>Obs</th><th>Ações</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+    container.querySelectorAll('[data-editoc]').forEach(btn => btn.addEventListener('click', () => showOnCallModal(+btn.dataset.editoc, active, refresh)));
+    container.querySelectorAll('[data-deloc]').forEach(btn => btn.addEventListener('click', async () => {
+      if (!confirm('Excluir este registro de sobreaviso?')) return;
+      await api('DELETE', `/api/on-call/${btn.dataset.deloc}`);
+      showToast('Registro excluído');
+      refresh();
+    }));
+  }
+  document.getElementById('ocEmp').addEventListener('change', refresh);
+  document.getElementById('ocFrom').addEventListener('change', refresh);
+  document.getElementById('ocTo').addEventListener('change', refresh);
+  document.getElementById('addOnCallBtn').addEventListener('click', () => showOnCallModal(null, active, refresh));
+  refresh();
+}
+
+async function showOnCallModal(id, employees, onSave) {
+  let entry = null;
+  if (id) {
+    const { entries } = await api('GET', '/api/on-call?date_from=2000-01-01&date_to=2099-12-31');
+    entry = entries.find(e => e.id === id);
+  }
+  const modal = document.getElementById('modal');
+  modal.innerHTML = `
+    <div class="modal-overlay" id="ocOverlay">
+      <div class="modal">
+        <div class="modal-header"><h3>${entry ? 'Editar Sobreaviso' : 'Novo Sobreaviso'}</h3><button class="btn btn-ghost btn-sm" id="closeOcModal">&times;</button></div>
+        <form id="ocForm">
+          <div class="modal-body">
+            <div class="form-group"><label>Funcionário</label><select id="ocFormEmp" ${entry ? 'disabled' : ''} required>${employees.map(e => `<option value="${e.id}" ${entry && entry.employee_id === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Data</label><input type="date" id="ocFormDate" value="${entry ? entry.date : formatDate(new Date())}" required></div>
+            <div class="form-row">
+              <div class="form-group"><label>Início</label><input type="time" id="ocFormStart" value="${entry ? entry.start_time : '18:00'}" required></div>
+              <div class="form-group"><label>Fim</label><input type="time" id="ocFormEnd" value="${entry ? entry.end_time : '08:00'}" required></div>
+            </div>
+            <div class="form-group"><label><input type="checkbox" id="ocFormCalled" ${entry && entry.called_in ? 'checked' : ''}> Foi acionado</label></div>
+            <div id="calledFields" style="display:${entry && entry.called_in ? 'block' : 'none'}">
+              <div class="form-row">
+                <div class="form-group"><label>Acion. Início</label><input type="time" id="ocFormCalledStart" value="${entry ? entry.called_start || '' : ''}"></div>
+                <div class="form-group"><label>Acion. Fim</label><input type="time" id="ocFormCalledEnd" value="${entry ? entry.called_end || '' : ''}"></div>
+              </div>
+            </div>
+            <div class="form-group"><label>Observações</label><input type="text" id="ocFormNotes" value="${entry ? esc(entry.notes || '') : ''}" placeholder="Opcional"></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" id="cancelOcModal">Cancelar</button>
+            <button type="submit" class="btn btn-primary btn-sm">${entry ? 'Salvar' : 'Adicionar'}</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+  const close = () => { modal.innerHTML = ''; };
+  document.getElementById('closeOcModal').addEventListener('click', close);
+  document.getElementById('cancelOcModal').addEventListener('click', close);
+  document.getElementById('ocOverlay').addEventListener('click', e => { if (e.target.id === 'ocOverlay') close(); });
+  document.getElementById('ocFormCalled').addEventListener('change', e => {
+    document.getElementById('calledFields').style.display = e.target.checked ? 'block' : 'none';
+  });
+  document.getElementById('ocForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const data = {
+      employee_id: entry ? entry.employee_id : +document.getElementById('ocFormEmp').value,
+      date: document.getElementById('ocFormDate').value,
+      start_time: document.getElementById('ocFormStart').value,
+      end_time: document.getElementById('ocFormEnd').value,
+      called_in: document.getElementById('ocFormCalled').checked,
+      called_start: document.getElementById('ocFormCalledStart').value || null,
+      called_end: document.getElementById('ocFormCalledEnd').value || null,
+      notes: document.getElementById('ocFormNotes').value.trim() || null
+    };
+    try {
+      if (entry) { await api('PUT', `/api/on-call/${entry.id}`, data); showToast('Sobreaviso atualizado'); }
+      else { await api('POST', '/api/on-call', data); showToast('Sobreaviso adicionado'); }
+      close(); if (onSave) onSave();
+    } catch (err) { showToast(err.message); }
+  });
+}
+
+// ─── Admin: Monthly Closing (Fechamento) ───
+async function renderAdminClosing() {
+  const content = document.getElementById('content');
+  const now = new Date();
+  const prevMonth = now.getMonth() === 0 ? 11 : now.getMonth() - 1;
+  const prevYear = now.getMonth() === 0 ? now.getFullYear() - 1 : now.getFullYear();
+
+  content.innerHTML = `
+    <h2 class="section-title">Fechamento Mensal</h2>
+    <div class="filter-bar">
+      <select id="clMonth">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${(i) === prevMonth ? 'selected' : ''}>${getMonthName(i)}</option>`).join('')}</select>
+      <select id="clYear">${[now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1].map(y => `<option value="${y}" ${y === prevYear ? 'selected' : ''}>${y}</option>`).join('')}</select>
+      <button class="btn btn-primary btn-sm" id="loadClosing">Consultar</button>
+      <button class="btn btn-success btn-sm" id="closeAllBtn">Fechar Todos</button>
+    </div>
+    <div id="clContent"><div class="loading">Carregando...</div></div>`;
+
+  async function refresh() {
+    const m = +document.getElementById('clMonth').value;
+    const y = +document.getElementById('clYear').value;
+    const container = document.getElementById('clContent');
+    container.innerHTML = '<div class="loading">Carregando...</div>';
+
+    const [empData, closingData] = await Promise.all([
+      api('GET', '/api/employees'),
+      api('GET', `/api/closings?month=${m}&year=${y}`)
+    ]);
+    const employees = empData.employees.filter(e => e.active && e.role !== 'admin');
+    const closingMap = {};
+    for (const c of closingData.closings) closingMap[c.employee_id] = c;
+
+    const summaries = [];
+    for (const emp of employees) {
+      try {
+        const rpt = await api('GET', `/api/reports?employee_id=${emp.id}&month=${m}&year=${y}`);
+        summaries.push({ emp, summary: rpt.summary, closing: closingMap[emp.id] || null });
+      } catch { summaries.push({ emp, summary: null, closing: closingMap[emp.id] || null }); }
+    }
+
+    if (!summaries.length) { container.innerHTML = '<div class="empty-state"><p>Nenhum funcionário ativo.</p></div>'; return; }
+
+    let rows = summaries.map(({ emp, summary: s, closing: cl }) => {
+      const isClosed = cl && cl.status === 'closed';
+      return `<tr>
+        <td><strong>${esc(emp.name)}</strong></td>
+        <td class="mono">${s ? minutesToStr(s.total_minutes) : '-'}</td>
+        <td class="mono">${s ? minutesToStr(s.total_expected) : '-'}</td>
+        <td class="mono" style="color:${s && s.overtime > 0 ? 'var(--success)' : 'inherit'}">${s ? minutesToStr(s.overtime) : '-'}</td>
+        <td class="mono" style="color:${s && s.hour_bank_balance >= 0 ? 'var(--success)' : 'var(--danger)'}">${s ? (s.hour_bank_balance >= 0 ? '+' : '') + minutesToStr(s.hour_bank_balance) : '-'}</td>
+        <td>${s ? s.late_days : '-'}</td>
+        <td>${s ? s.absences : '-'}</td>
+        <td>${isClosed ? '<span class="badge badge-success">Fechado</span>' : '<span class="badge badge-warning">Aberto</span>'}</td>
+        <td>
+          ${!isClosed ? `<button class="btn btn-success btn-sm" data-close-emp="${emp.id}">Fechar</button>` : `<button class="btn btn-ghost btn-sm" data-reopen-emp="${emp.id}">Reabrir</button>`}
+        </td>
+      </tr>`;
+    }).join('');
+
+    const totalClosed = summaries.filter(s => s.closing && s.closing.status === 'closed').length;
+    container.innerHTML = `
+      <p style="font-size:14px;margin-bottom:16px"><strong>${totalClosed}</strong> de <strong>${summaries.length}</strong> funcionários com mês fechado.</p>
+      <div class="table-container"><table>
+        <thead><tr><th>Funcionário</th><th>Trabalhado</th><th>Esperado</th><th>H. Extras</th><th>Banco</th><th>Atrasos</th><th>Faltas</th><th>Status</th><th>Ação</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+
+    container.querySelectorAll('[data-close-emp]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm(`Fechar o mês para este funcionário?`)) return;
+        await api('POST', '/api/closings', { employee_id: +btn.dataset.closeEmp, month: m, year: y });
+        showToast('Mês fechado');
+        refresh();
+      });
+    });
+    container.querySelectorAll('[data-reopen-emp]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('Reabrir o mês para este funcionário?')) return;
+        await api('POST', '/api/closings/reopen', { employee_id: +btn.dataset.reopenEmp, month: m, year: y });
+        showToast('Mês reaberto');
+        refresh();
+      });
+    });
+  }
+
+  document.getElementById('loadClosing').addEventListener('click', refresh);
+  document.getElementById('closeAllBtn').addEventListener('click', async () => {
+    const m = +document.getElementById('clMonth').value;
+    const y = +document.getElementById('clYear').value;
+    if (!confirm(`Fechar o mês de ${getMonthName(m - 1)} ${y} para TODOS os funcionários?`)) return;
+    await api('POST', '/api/closings/close-all', { month: m, year: y });
+    showToast('Mês fechado para todos');
+    refresh();
+  });
+  refresh();
 }
 
 // ─── Admin: Corrections & Certificates ───
