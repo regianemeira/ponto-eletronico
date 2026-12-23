@@ -67,6 +67,20 @@ O servidor roda em `http://localhost:3000`.
 | DELETE | `/api/records/:id` | Excluir registro (admin) |
 | GET | `/api/reports` | Relatório mensal (admin) |
 
+## Deploy em servidor com nginx
+
+1. Crie um subdomínio no DNS apontando para o IP do servidor (ex: `ponto.seudominio.com.br`)
+2. No servidor:
+
+```bash
+git clone https://github.com/regianemeira/ponto-eletronico.git
+cd ponto-eletronico
+chmod +x deploy.sh
+sudo ./deploy.sh ponto.seudominio.com.br
+```
+
+O script sobe o container Docker, configura o nginx como reverse proxy e ativa HTTPS com Certbot.
+
 ## Variáveis de ambiente
 
 | Variável | Padrão | Descrição |
