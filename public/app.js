@@ -56,7 +56,65 @@ function statusBadge(status) {
 }
 
 // ─── State ───
-let state = { user: null, view: 'clock', pendingCorrections: 0, pendingCertificates: 0 };
+let state = { user: null, view: 'clock', pendingCorrections: 0, pendingCertificates: 0, pushSupported: false, pushSubscribed: false };
+
+// ─── Push Notifications ───
+async function initPush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  state.pushSupported = true;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    state.pushSubscribed = !!sub;
+  } catch {}
+}
+
+async function subscribePush() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') { showToast('Permissão de notificação negada'); return; }
+    const { publicKey } = await api('GET', '/api/push/vapid-key');
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey)
+    });
+    await api('POST', '/api/push/subscribe', { subscription: sub.toJSON() });
+    state.pushSubscribed = true;
+    showToast('Notificações ativadas');
+    render();
+  } catch (err) { showToast('Erro ao ativar notificações: ' + err.message); }
+}
+
+async function unsubscribePush() {
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await api('POST', '/api/push/unsubscribe', { endpoint: sub.endpoint });
+      await sub.unsubscribe();
+    }
+    state.pushSubscribed = false;
+    showToast('Notificações desativadas');
+    render();
+  } catch (err) { showToast('Erro: ' + err.message); }
+}
+
+async function testPush() {
+  try {
+    await api('POST', '/api/push/test');
+    showToast('Notificação de teste enviada');
+  } catch (err) { showToast(err.message); }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - base64String.length % 4) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) outputArray[i] = rawData.charCodeAt(i);
+  return outputArray;
+}
 
 // ─── Init ───
 async function init() {
@@ -66,6 +124,7 @@ async function init() {
     state.pendingCorrections = data.pending_corrections || 0;
     state.pendingCertificates = data.pending_certificates || 0;
     state.view = state.user.role === 'admin' ? 'dashboard' : 'clock';
+    await initPush();
     render();
   } catch {
     state.user = null;
@@ -172,6 +231,9 @@ function renderHeader() {
         <nav class="header-nav">${navBtns}</nav>
       </div>
       <div class="header-right">
+        ${state.pushSupported ? `<button class="btn btn-ghost btn-sm" id="pushToggle" title="${state.pushSubscribed ? 'Desativar notificações' : 'Ativar notificações'}">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="${state.pushSubscribed ? 'var(--accent)' : 'none'}" stroke="${state.pushSubscribed ? 'var(--accent)' : 'currentColor'}" stroke-width="2" stroke-linecap="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        </button>` : ''}
         <div class="user-badge">
           <div class="user-avatar">${esc(initials)}</div>
           <span>${esc(u.name)}</span>
@@ -193,6 +255,13 @@ function setupHeader() {
     state.user = null;
     render();
   });
+  const pushBtn = document.getElementById('pushToggle');
+  if (pushBtn) {
+    pushBtn.addEventListener('click', () => {
+      if (state.pushSubscribed) unsubscribePush();
+      else subscribePush();
+    });
+  }
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.view = btn.dataset.view;
@@ -1356,6 +1425,40 @@ async function renderAdminCorrections() {
 
   loadTab();
 }
+
+// ─── PWA Install Prompt ───
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  showInstallBanner();
+});
+
+function showInstallBanner() {
+  if (!deferredInstallPrompt || document.querySelector('.install-banner')) return;
+  const banner = document.createElement('div');
+  banner.className = 'install-banner';
+  banner.innerHTML = `
+    <span>Instale o Ponto Eletrônico no seu celular</span>
+    <button class="btn btn-primary btn-sm" id="installBtn">Instalar</button>
+    <button class="btn btn-ghost btn-sm" id="dismissInstall">&times;</button>`;
+  document.body.prepend(banner);
+  document.getElementById('installBtn').addEventListener('click', async () => {
+    deferredInstallPrompt.prompt();
+    const result = await deferredInstallPrompt.userChoice;
+    if (result.outcome === 'accepted') showToast('App instalado com sucesso!');
+    deferredInstallPrompt = null;
+    banner.remove();
+  });
+  document.getElementById('dismissInstall').addEventListener('click', () => banner.remove());
+}
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  const banner = document.querySelector('.install-banner');
+  if (banner) banner.remove();
+  showToast('Ponto Eletrônico instalado!');
+});
 
 // ─── Boot ───
 init();

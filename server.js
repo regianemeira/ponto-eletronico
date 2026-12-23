@@ -1,9 +1,15 @@
 const express = require('express');
 const session = require('express-session');
 const multer = require('multer');
+const webpush = require('web-push');
 const path = require('path');
 const fs = require('fs');
 const db = require('./database');
+
+// VAPID keys for push notifications
+const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || 'BNOFQUBl2e3pjiGcTZfkGfZVxmKo8BzNYND1EpGkgJeLHk3QDsuOZZ2z7S2cA2etIsoODo3-5m4mJg90DLgbgGA';
+const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || 'oe-0fqaQeLUUBVxXSgAltBXbJpXpoHBF4C90xQcR7Ks';
+webpush.setVapidDetails('mailto:ponto@appdigital.tech', VAPID_PUBLIC, VAPID_PRIVATE);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -123,6 +129,7 @@ app.post('/api/corrections', requireAuth, (req, res) => {
   const correction = db.createCorrectionRequest({
     employee_id: req.session.user.id, record_id, date, field, old_value, new_value, reason
   });
+  sendNotificationToAdmins({ title: 'Nova correção de batida', body: `${req.session.user.name} solicitou correção`, tag: 'corr-' + correction.id });
   res.status(201).json({ correction });
 });
 
@@ -135,6 +142,8 @@ app.put('/api/corrections/:id', requireAdmin, (req, res) => {
     status, admin_notes, reviewed_by: req.session.user.id
   });
   if (!correction) return res.status(404).json({ error: 'Solicitação não encontrada' });
+  const sl = status === 'approved' ? 'aprovada' : 'rejeitada';
+  sendNotificationToEmployee(correction.employee_id, { title: `Correção ${sl}`, body: `Sua correção de ${correction.date} foi ${sl}`, tag: 'corr-rev-' + correction.id });
   res.json({ correction });
 });
 
@@ -158,6 +167,7 @@ app.post('/api/certificates', requireAuth, upload.single('file'), (req, res) => 
     file_path: req.file ? req.file.filename : null,
     file_name: req.file ? req.file.originalname : null
   });
+  sendNotificationToAdmins({ title: 'Novo atestado médico', body: `${req.session.user.name} enviou um atestado`, tag: 'cert-' + cert.id });
   res.status(201).json({ certificate: cert });
 });
 
@@ -170,6 +180,8 @@ app.put('/api/certificates/:id', requireAdmin, (req, res) => {
     status, admin_notes, reviewed_by: req.session.user.id
   });
   if (!cert) return res.status(404).json({ error: 'Atestado não encontrado' });
+  const sl = status === 'approved' ? 'aprovado' : 'rejeitado';
+  sendNotificationToEmployee(cert.employee_id, { title: `Atestado ${sl}`, body: `Seu atestado médico foi ${sl}`, tag: 'cert-rev-' + cert.id });
   res.json({ certificate: cert });
 });
 
@@ -447,6 +459,60 @@ app.post('/api/closings/close-all', requireAdmin, (req, res) => {
   }
   res.json({ closings: results });
 });
+
+// ─── Push Notifications ───
+
+app.get('/api/push/vapid-key', (req, res) => {
+  res.json({ publicKey: VAPID_PUBLIC });
+});
+
+app.post('/api/push/subscribe', requireAuth, (req, res) => {
+  const { subscription } = req.body;
+  if (!subscription || !subscription.endpoint || !subscription.keys) {
+    return res.status(400).json({ error: 'Subscription inválida' });
+  }
+  db.savePushSubscription(req.session.user.id, subscription);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', requireAuth, (req, res) => {
+  const { endpoint } = req.body;
+  if (endpoint) db.removePushSubscription(endpoint);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/test', requireAuth, (req, res) => {
+  const subs = db.getPushSubscriptions(req.session.user.id);
+  let sent = 0;
+  for (const sub of subs) {
+    const pushSub = { endpoint: sub.endpoint, keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth } };
+    webpush.sendNotification(pushSub, JSON.stringify({
+      title: 'Ponto Eletrônico',
+      body: 'Notificações ativas! Você será notificado sobre eventos importantes.',
+      tag: 'test'
+    })).then(() => sent++).catch(() => db.removePushSubscription(sub.endpoint));
+  }
+  res.json({ ok: true, subscriptions: subs.length });
+});
+
+function sendNotificationToEmployee(employeeId, payload) {
+  const subs = db.getPushSubscriptions(employeeId);
+  for (const sub of subs) {
+    const pushSub = { endpoint: sub.endpoint, keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth } };
+    webpush.sendNotification(pushSub, JSON.stringify(payload))
+      .catch(() => db.removePushSubscription(sub.endpoint));
+  }
+}
+
+function sendNotificationToAdmins(payload) {
+  const subs = db.getAdminPushSubscriptions();
+  for (const sub of subs) {
+    const pushSub = { endpoint: sub.endpoint, keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth } };
+    webpush.sendNotification(pushSub, JSON.stringify(payload))
+      .catch(() => db.removePushSubscription(sub.endpoint));
+  }
+}
+
 
 // ─── SPA fallback ───
 app.get('*', (req, res) => {

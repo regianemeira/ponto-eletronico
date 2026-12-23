@@ -357,3 +357,18 @@ tfoot td { background: var(--surface-alt); border-top: 2px solid var(--border); 
 @media (min-width: 641px) {
   .mobile-nav { display: none !important; }
 }
+
+/* PWA standalone mode */
+@media all and (display-mode: standalone) {
+  body { padding-top: env(safe-area-inset-top); }
+  .header { padding-top: env(safe-area-inset-top); }
+}
+
+/* Install banner */
+.install-banner {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 20px; gap: 12px;
+  background: var(--accent-light); border-bottom: 1px solid var(--accent);
+  font-size: 14px; color: var(--accent);
+}
+.install-banner button { flex-shrink: 0; }

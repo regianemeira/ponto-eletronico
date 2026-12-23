@@ -9,6 +9,8 @@ services:
       - SESSION_SECRET=${SESSION_SECRET:-mude-este-secret-em-producao}
       - DB_PATH=/data/ponto.db
       - UPLOADS_DIR=/data/uploads
+      - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY:-BNOFQUBl2e3pjiGcTZfkGfZVxmKo8BzNYND1EpGkgJeLHk3QDsuOZZ2z7S2cA2etIsoODo3-5m4mJg90DLgbgGA}
+      - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY:-oe-0fqaQeLUUBVxXSgAltBXbJpXpoHBF4C90xQcR7Ks}
     restart: unless-stopped
 
 volumes:
