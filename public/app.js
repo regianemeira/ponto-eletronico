@@ -273,9 +273,6 @@ function renderLogin() {
           <div id="loginError" style="color:var(--danger);font-size:13px;margin-bottom:12px;display:none"></div>
           <button type="submit" class="btn btn-primary btn-full">Entrar</button>
         </form>
-        <div style="margin-top:16px;text-align:center;font-size:12px;color:var(--text-secondary)">
-          Acesso admin padrão: admin / 1234
-        </div>
       </div>
     </div>`;
 }
